@@ -1,8 +1,8 @@
 <?php
 /**
- * 画面（閲覧のみ）。開いた時点で各サイトの /_health を「前回の定期確認以降」で取りに行って表示する（種類ごとの記録は cron だけが残す）。
+ * 画面（閲覧のみ）。開いた時点で各サイトの /_health を「直近 screen_hours 時間（既定 24）」で取りに行って表示する（種類ごとの記録は cron だけが残す）。
  *   /            一覧
- *   /?site=キー  サイトの詳細（今回の取得・直近 7 日の記録・確認の履歴）
+ *   /?site=キー  サイトの詳細（直近 N 時間・直近 7 日の記録・確認の履歴）
  * 入口は IP 制限 + ベーシック認証（config.php）。ここでは通知しない（通知は bin/check.php = cron）。
  */
 declare(strict_types=1);
@@ -48,7 +48,7 @@ if ($key !== null) {
         return;
     }
     $result = $monitor->run([$key], false, $now)[$key];
-    echo View::site($site, $result, $store->recentIssues($key, date('Y-m-d', $now), 7), $store->checks($key, 48));
+    echo View::site($site, $result, $store->recentIssues($key, date('Y-m-d', $now), 7), $store->checks($key, 48), $config['screen_hours']);
     return;
 }
 

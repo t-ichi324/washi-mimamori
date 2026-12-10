@@ -20,6 +20,7 @@ final class Config
         'warn_limit'        => 50,         // その日の定期確認で取れた警告の合計がこれ以上でメール（1 日 1 通）。0 で通知しない
         'down_after'        => 2,          // 応答なしがこの回数続いたらメール
         'daily_report_hour' => 8,          // この時刻以降の最初の定期確認で日次の報告を送る。null で送らない
+        'screen_hours'      => 24,         // 画面に出す件数の期間（直近 N 時間。1〜168）
         'timeout'           => 10,         // 1 サイトの取得の上限（秒）
         'allow_ips'         => [],         // 画面を開ける IP / CIDR。空なら IP では絞らない
         'user'              => '',
@@ -46,6 +47,7 @@ final class Config
             throw new \RuntimeException("storage を作れません: {$config['storage']}");
         }
         date_default_timezone_set((string)$config['timezone']);
+        $config['screen_hours'] = max(1, min(Monitor::MAX_DAYS * 24, (int)$config['screen_hours']));
 
         $sites = [];
         foreach ((array)$config['sites'] as $key => $site) {

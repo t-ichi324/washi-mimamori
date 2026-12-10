@@ -101,6 +101,11 @@ $check('error: header shows window',       str_contains($body, 'エラー（12-1
 $serve('quiet', 'tok-q', ['status' => 'error', 'log' => ['top' => [$group('error', '画面で見た', 1, '2026-12-10 09:50:00', 'q1')]]]);
 $r = $monitor->run(['quiet'], false, $t('09:55'))['quiet'];
 $check('screen: sees, NEW, not recorded',  $r['errors'] === 1 && $r['new'] === 1 && count($r['findings']) === 1 && $store->issues('quiet', '2026-12-10') === []);
+$r = $monitor->run(['alpha'], false, $t('09:56'))['alpha'];
+$check('screen: past 24h (not since cron)', file_get_contents("$tmp/fake/alpha.since") === '2026-12-09 09:56:00' && $r['errors'] === 2);   // 前回の cron（09:40）以降なら 0
+$c6 = ['screen_hours' => 6] + $config;
+(new Monitor($c6, $store, new Mailer($c6, $store)))->run(['alpha'], false, $t('09:57'));
+$check('screen: screen_hours changes range', file_get_contents("$tmp/fake/alpha.since") === '2026-12-10 03:57:00');
 $serve('quiet', 'tok-q');
 
 // ── 日次の報告（8 時以降の最初の cron = 08:40） ──
@@ -272,7 +277,7 @@ file_put_contents("$tmp/config.php", str_replace("'192.0.2.0/24'", "'127.0.0.1'"
 $check('web: list 200',                    $code === 200 && str_contains($html, 'アルファ') && str_contains($html, '最近の通知'));
 $check('web: tokens not shown',            !str_contains($html, 'tok-a') && !str_contains($html, 'tok-b'));
 [$code, $html] = $get('/?site=alpha');
-$check('web: site detail',                 $code === 200 && str_contains($html, '今回の取得') && str_contains($html, '直近 7 日の記録') && str_contains($html, '確認の履歴'));
+$check('web: site detail',                 $code === 200 && str_contains($html, '直近 24 時間') && str_contains($html, '直近 7 日の記録') && str_contains($html, '確認の履歴'));
 $check('web: unknown site 404',            $get('/?site=nope')[0] === 404);
 $check('web: no auth 401',                 $get('/', null)[0] === 401);
 $check('web: html escaped',                (function () use ($serve, $group, $get) {

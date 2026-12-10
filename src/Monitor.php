@@ -8,8 +8,8 @@ namespace Mimamori;
  *
  * - 取る範囲はサイトごとに「前回の定期確認でサイトが返した checked_at より後」（/_health?since=）。
  *   cron を 1 日 1 回でも 1 時間ごとでも、期間が重ならず取りこぼしも無い。初回は 24 時間前から、最大 7 日前まで
- * - 種類ごとの記録（issues）は cron だけが残す（件数は足し算）。画面は同じ範囲を見るだけで記録しない
- *   （記録すると次の cron で同じ分をもう一度数えてしまう）。画面で見つけたエラーは次の cron で記録・通知される
+ * - 画面は「直近 screen_hours 時間（既定 24）」を取って見せるだけ。種類ごとの記録（issues）は cron だけが残す（件数は足し算）
+ *   （画面でも記録すると次の cron で同じ分をもう一度数えてしまう）。画面で見つけたエラーは次の cron で記録・通知される
  * - 通知の状態（応答なしの回数・通知済み）も cron だけが進める
  *
  * 通知（cron のとき。1 回の実行で 1 通にまとめる）:
@@ -37,7 +37,7 @@ final class Monitor
         $at = date('Y-m-d H:i:s', $now);
 
         $since = [];
-        foreach ($sites as $key => $site) $since[$key] = $this->since($key, $now);
+        foreach ($sites as $key => $site) $since[$key] = $notify ? $this->since($key, $now) : date('Y-m-d H:i:s', $now - (int)($this->config['screen_hours'] ?? 24) * 3600);
         $fetched = $sites ? Fetcher::fetchAll($sites, $since, (int)$this->config['timeout'], $now) : [];
         $results = [];
         $sections = [];

@@ -28,18 +28,18 @@ final class View
     /** 一覧: 開いた時点の結果 + 最後の定期確認 + 最近の通知 */
     public static function index(array $results, ?string $lastCron, array $mails, int $now, array $config = []): string
     {
+        $hours = (int)($config['screen_hours'] ?? 24);
         $rows = '';
         foreach ($results as $r) {
-            $since = '<div class="muted">' . h(substr($r['since'], 5, 11)) . ' 以降</div>';
             $detail = $r['status'] === 'down'
                 ? '<span class="muted">' . h($r['message']) . '</span>'
-                : 'エラー <b>' . $r['errors'] . '</b> / 警告 ' . $r['warnings'] . ($r['new'] ? ' <span class="new">NEW ' . $r['new'] . '</span>' : '') . $since;
+                : 'エラー <b>' . $r['errors'] . '</b> / 警告 ' . $r['warnings'] . ($r['new'] ? ' <span class="new">NEW ' . $r['new'] . '</span>' : '');
             $rows .= '<tr><td>' . self::badge($r['status']) . '</td><td><a href="?site=' . h(rawurlencode($r['key'])) . '">' . h($r['name']) . '</a>'
                 . '<div class="muted">' . h($r['key']) . '</div></td><td>' . $detail . '</td><td class="muted">' . $r['ms'] . 'ms</td></tr>';
         }
         $body = '<h1>サイトの状態 <a class="btn" href="./">今すぐ確認</a></h1>'
-            . '<p class="muted">' . h(date('Y-m-d H:i:s', $now)) . ' 時点。件数は前回の定期確認より後の分（まだ無ければ 24 時間分）</p>'
-            . ($rows ? '<table><thead><tr><th>状態</th><th>サイト</th><th>前回の定期確認以降</th><th>応答</th></tr></thead><tbody>' . $rows . '</tbody></table>'
+            . '<p class="muted">' . h(date('Y-m-d H:i:s', $now)) . ' 時点の直近 ' . $hours . ' 時間（' . h(date('m-d H:i', $now - $hours * 3600)) . ' 以降）</p>'
+            . ($rows ? '<table><thead><tr><th>状態</th><th>サイト</th><th>直近 ' . $hours . ' 時間</th><th>応答</th></tr></thead><tbody>' . $rows . '</tbody></table>'
                      : '<p class="notice">config.php の sites にサイトを書いてください。</p>');
 
         $stale = $lastCron === null || $now - strtotime($lastCron) > 25 * 3600;
@@ -75,6 +75,7 @@ final class View
             ['警告', $limit((int)$c['warn_limit']) . '。それ未満は記録だけ'],
             ['応答なし', '<b>' . (int)$c['down_after'] . ' 回</b>続いたらメール。復旧したら 1 通'],
             ['日次の報告', $daily],
+            ['画面の件数', '直近 <b>' . (int)$c['screen_hours'] . ' 時間</b>（screen_hours）'],
             ['取得の待ち時間', (int)$c['timeout'] . ' 秒（1 サイトあたり）'],
             ['記録を残す期間', (int)$c['keep_days'] . ' 日'],
             ['画面を開ける IP', $c['allow_ips'] ? implode('、', array_map('h', $c['allow_ips'])) : '<span class="warn-text">制限なし</span>'],
@@ -131,8 +132,8 @@ final class View
             . '</ul></details>';
     }
 
-    /** サイトの詳細: 今回の取得（前回の定期確認以降）+ 直近 7 日の記録（cron の分）+ 確認の履歴 */
-    public static function site(array $site, array $r, array $recent, array $checks): string
+    /** サイトの詳細: 直近 N 時間（開いた時点で取得）+ 直近 7 日の記録（cron の分）+ 確認の履歴 */
+    public static function site(array $site, array $r, array $recent, array $checks, int $hours = 24): string
     {
         $body = '<p><a href="./">← 一覧</a></p><h1>' . h($site['name']) . ' ' . self::badge($r['status'])
             . ' <a class="btn" href="?site=' . h(rawurlencode($site['key'])) . '">今すぐ確認</a></h1>'
@@ -145,8 +146,8 @@ final class View
                 . ' / PHP ' . h($d['php'] ?? '-') . (!empty($d['maintenance']) ? ' / <span class="warn-text">メンテナンス中</span>' : '') . '</p>';
         }
 
-        $body .= '<h2>今回の取得（' . h(substr($r['since'], 5, 11)) . ' 以降）</h2>'
-            . '<p class="muted">前回の定期確認より後の分。記録と通知は次の定期確認で行います。</p>' . self::issueTable($r['findings'], false);
+        $body .= '<h2>直近 ' . $hours . ' 時間（' . h(substr($r['since'], 5, 11)) . ' 以降）</h2>'
+            . '<p class="muted">開いた時点で取ったもの。まだ記録・通知していない分は次の定期確認で行います。</p>' . self::issueTable($r['findings'], false);
         $body .= '<h2>直近 7 日の記録</h2><p class="muted">定期確認で記録した分（最後に起きた日ごと）。</p>' . self::issueTable($recent, true);
 
         $body .= '<h2>確認の履歴</h2><table><thead><tr><th>日時</th><th></th><th>状態</th><th>エラー</th><th>警告</th><th></th></tr></thead><tbody>';
