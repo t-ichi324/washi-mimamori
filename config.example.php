@@ -28,6 +28,8 @@ return [
     // 別のドメイン（gmail.com など）にすると SPF が合わず、Gmail に弾かれたり迷惑メールに入ったりする
     'mail_from' => 'mimamori@example.jp',
     'mail_from_name' => 'washi-mimamori',       // 差出人の名前
+    'mail_subject_prefix' => '[mimamori]',      // 件名の頭（例: [mimamori] エラー: ショップ）。'' で付けない
+    'mail_signature' => 'washi-mimamori',       // 本文の末尾の署名（-- の下。site_url はその下に付く）。'' で付けない
     'mail_driver' => 'mail',                    // mail: 送る / log: 送らずに storage/mail.log に書く（設置直後の確認用）
     'warn_limit' => 50,                         // 当日の警告がこの件数以上でメール（1 日 1 通）。0 で送らない
     'down_after' => 2,                          // 応答なしがこの回数続いたらメール（復旧したら 1 通）

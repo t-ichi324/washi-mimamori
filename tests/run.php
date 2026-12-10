@@ -152,6 +152,23 @@ $serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 1, 'warning'
 $monitor->run(['alpha'], true, strtotime('2026-12-11 09:40'));
 $check('next day: mailed again, not NEW',  str_contains($lastMail()['body'], '送信失敗') && !str_contains($lastMail()['body'], '[NEW] 送信失敗'));
 $check('next day: past issues kept',       count($store->pastIssues('alpha', '2026-12-11', 7)) > 0);
+$check('footer: default signature + url',  str_ends_with($lastMail()['body'], "\n\n--\nwashi-mimamori\nhttps://mimamori.example.jp/"));
+
+// ── 件名の頭・署名を変える（別の記録で） ──
+mkdir("$tmp/storage2");
+$store2 = new Store("$tmp/storage2/mimamori.db");
+$custom = function (array $over) use ($config, $store2, $t): array {
+    $c = $over + $config;
+    (new Monitor($c, $store2, new Mailer($c, $store2)))->run(['alpha'], true, $t('07:00'));
+    return $store2->mails(1)[0];
+};
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '署名の確認', 1, '2026-12-10 06:50:00', 'c1')]]]);
+$m = $custom(['mail_subject_prefix' => '[Washi監視]', 'mail_signature' => "Washi 運用\n担当: 情報システム"]);
+$check('custom: subject prefix',           $m['subject'] === '[Washi監視] エラー: アルファ');
+$check('custom: signature lines + url',    str_ends_with($m['body'], "\n\n--\nWashi 運用\n担当: 情報システム\nhttps://mimamori.example.jp/"));
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '署名なし', 1, '2026-12-10 06:55:00', 'c2')]]]);
+$m = $custom(['mail_subject_prefix' => '', 'mail_signature' => '', 'site_url' => '']);
+$check('custom: empty → no prefix/footer', $m['subject'] === 'エラー: アルファ' && !str_contains($m['body'], "\n--\n"));
 
 // ── 実際の送信（sendmail の代わりにファイルへ。washi/mail と同じヘッダー） ──
 $raw = "$tmp/sendmail.txt";

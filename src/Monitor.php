@@ -167,7 +167,14 @@ final class Monitor
         foreach (['エラー', '応答なし', '警告多数', '復旧'] as $kind) {
             if (!empty($kinds[$kind])) $parts[] = "$kind: " . implode('、', $kinds[$kind]);
         }
-        return '[mimamori] ' . implode(' / ', $parts);
+        return $this->withPrefix(implode(' / ', $parts));
+    }
+
+    /** 件名の頭に mail_subject_prefix を付ける */
+    private function withPrefix(string $subject): string
+    {
+        $prefix = trim((string)$this->config['mail_subject_prefix']);
+        return $prefix !== '' ? "$prefix $subject" : $subject;
     }
 
     /** 日次の報告（1 日 1 通）。異常が無くても送る（届かなければ監視自体が止まっている） */
@@ -178,7 +185,7 @@ final class Monitor
 
         $over = fn(array $r) => ($limit = $this->config['sites'][$r['key']]['warn_limit'] ?? 0) > 0 && $r['warnings'] >= $limit;
         $bad = array_filter($results, fn($r) => $r['status'] !== 'ok' || $over($r));
-        $subject = sprintf('[mimamori] 日次 %s 全%dサイト %s', $day, count($results), $bad ? '要確認 ' . count($bad) : '異常なし');
+        $subject = $this->withPrefix(sprintf('日次 %s 全%dサイト %s', $day, count($results), $bad ? '要確認 ' . count($bad) : '異常なし'));
         $lines = [];
         foreach ($results as $r) {
             $label = self::LABELS[$r['status'] === 'ok' && $over($r) ? 'warn' : $r['status']];
@@ -195,8 +202,10 @@ final class Monitor
         return $this->config['site_url'] !== '' ? rtrim($this->config['site_url'], '/') . '/?site=' . rawurlencode($key) : '';
     }
 
+    /** 署名（mail_signature）と画面の URL。どちらも空なら付けない */
     private function footer(): string
     {
-        return "\n\n--\nwashi-mimamori" . ($this->config['site_url'] !== '' ? "\n" . $this->config['site_url'] : '');
+        $lines = array_filter([trim((string)$this->config['mail_signature']), (string)$this->config['site_url']], 'strlen');
+        return $lines ? "\n\n--\n" . implode("\n", $lines) : '';
     }
 }
