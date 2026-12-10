@@ -1,0 +1,28 @@
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.6 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; color: #1f2937; background: #f6f7f9; }
+header { background: #1f2937; padding: 10px 20px; }
+.brand { color: #fff; font-weight: 700; text-decoration: none; }
+main { max-width: 1100px; margin: 0 auto; padding: 16px 20px 40px; }
+h1 { font-size: 20px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+h2 { font-size: 16px; margin-top: 28px; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }
+a { color: #2563eb; }
+table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e5e7eb; }
+th, td { padding: 7px 10px; border-bottom: 1px solid #eef0f3; text-align: left; vertical-align: top; }
+th { background: #f9fafb; font-weight: 600; font-size: 13px; color: #4b5563; }
+.muted { color: #6b7280; font-size: 12px; }
+.nowrap { white-space: nowrap; }
+.btn { font-size: 13px; font-weight: 400; padding: 3px 10px; border: 1px solid #2563eb; border-radius: 4px; text-decoration: none; background: #fff; }
+.badge { display: inline-block; min-width: 64px; text-align: center; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; color: #fff; }
+.badge.ok { background: #16a34a; }
+.badge.warn { background: #d97706; }
+.badge.error { background: #dc2626; }
+.badge.down { background: #4b5563; }
+.new { display: inline-block; padding: 0 6px; border-radius: 3px; background: #7c3aed; color: #fff; font-size: 11px; font-weight: 700; }
+.warn-text { color: #b45309; }
+.notice { background: #fff; border: 1px solid #e5e7eb; border-left: 4px solid #d97706; padding: 10px 14px; }
+details summary { cursor: pointer; }
+pre { white-space: pre-wrap; background: #f9fafb; padding: 8px; font-size: 12px; }
+details.help { background: #fff; border: 1px solid #e5e7eb; padding: 8px 14px; margin-top: 8px; }
+details.help h3 { font-size: 14px; margin: 14px 0 4px; }
+details.help ol, details.help ul { margin: 4px 0; padding-left: 22px; }
+code { background: #f3f4f6; padding: 0 4px; border-radius: 3px; font-size: 12px; }

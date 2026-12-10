@@ -1,0 +1,17 @@
+# 入口の確認（IP 制限・ベーシック認証）は PHP 側（config.php）で行う。このファイルは設定で触らない
+
+# さくら（CGI 版 PHP）ではブラウザの認証情報が PHP に届かないので、明示的に渡す
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteCond %{HTTP:Authorization} .
+  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+</IfModule>
+
+DirectoryIndex index.php
+Options -Indexes
+
+# 検索エンジンに載せない・キャッシュさせない（PHP でも同じヘッダを出している。style.css 用）
+<IfModule mod_headers.c>
+  Header always set X-Robots-Tag "noindex, nofollow"
+  Header always set X-Content-Type-Options "nosniff"
+</IfModule>

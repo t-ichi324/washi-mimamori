@@ -1,0 +1,221 @@
+<?php
+/**
+ * `php tests/run.php`。最後に "failed: 0" が出れば成功。
+ * 偽の /_health（tests/fake_health.php）を php -S で立て、取得・記録・通知のルールと入口の確認を通しで確かめる。
+ */
+declare(strict_types=1);
+
+use Mimamori\{Config, Fetcher, Gate, Mailer, Monitor, Store};
+
+require dirname(__DIR__) . '/src/bootstrap.php';
+
+$pass = $fail = 0;
+$check = function (string $desc, bool $cond) use (&$pass, &$fail): void {
+    $cond ? $pass++ : $fail++;
+    echo ($cond ? '  ok   ' : '  FAIL '), $desc, "\n";
+};
+
+// ── 偽サーバーと作業フォルダ ──
+$tmp = sys_get_temp_dir() . '/mimamori-test-' . bin2hex(random_bytes(4));
+mkdir("$tmp/fake", 0777, true);
+mkdir("$tmp/storage");
+$sock = stream_socket_server('tcp://127.0.0.1:0');
+$port = (int)substr(strrchr(stream_socket_get_name($sock, false), ':'), 1);
+fclose($sock);
+$server = proc_open([PHP_BINARY, '-S', "127.0.0.1:$port", __DIR__ . '/fake_health.php'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, null, ['FAKE_DIR' => "$tmp/fake"] + getenv());
+for ($i = 0; $i < 50 && !@fsockopen('127.0.0.1', $port); $i++) usleep(100000);
+register_shutdown_function(function () use ($server, $tmp) {
+    proc_terminate($server);
+    exec('rm -rf ' . escapeshellarg($tmp));
+});
+
+$base = "http://127.0.0.1:$port";
+file_put_contents("$tmp/config.php", '<?php return ' . var_export([
+    'sites' => [
+        'alpha' => ['name' => 'アルファ', 'url' => "$base/alpha", 'token' => 'tok-a'],
+        'beta'  => ['name' => 'ベータ',   'url' => "$base/beta/", 'token' => 'tok-b', 'warn_limit' => 3],
+        'quiet' => ['name' => '通知なし', 'url' => "$base/quiet", 'token' => 'tok-q', 'notify' => false],
+    ],
+    'mail_to' => ['you@example.jp'], 'mail_driver' => 'log', 'down_after' => 2, 'daily_report_hour' => 8,
+    'site_url' => 'https://mimamori.example.jp/', 'storage' => "$tmp/storage", 'timeout' => 3,
+    'allow_ips' => ['192.0.2.0/24', '2001:db8::1'], 'user' => 'admin', 'password_hash' => password_hash('secret', PASSWORD_DEFAULT),
+], true) . ';');
+$config = Config::load("$tmp/config.php");
+$store = new Store("$tmp/storage/mimamori.db");
+$monitor = new Monitor($config, $store, new Mailer($config, $store));
+
+/** 偽サーバーの応答を決める */
+$serve = function (string $site, string $token, array $body = [], array $extra = []) use ($tmp): void {
+    $body += ['v' => 1, 'status' => 'ok', 'php' => '8.3.0', 'maintenance' => false, 'db' => ['status' => 'ok'],
+        'log' => ['error' => 0, 'warning' => 0, 'unparsed' => 0, 'top' => []], 'checks' => new stdClass()];
+    file_put_contents("$tmp/fake/$site.json", json_encode(['token' => $token, 'body' => $body] + $extra, JSON_UNESCAPED_UNICODE));
+};
+$group = fn(string $level, string $msg, int $count, string $last, ?string $fp = null)
+    => ['level' => $level, 'message' => $msg, 'count' => $count, 'first' => $last, 'last' => $last, 'fp' => $fp ?? substr(sha1($msg), 0, 12)];
+$mailCount = fn() => count($store->mails(1000));
+$lastMail = fn() => array_values(array_filter($store->mails(1000), fn($x) => !str_contains($x['subject'], '日次')))[0] ?? null;   // 日次の報告を除く
+$mentions = fn(string $text) => count(array_filter($store->mails(1000), fn($x) => str_contains($x['body'], $text)));
+$t = fn(string $s) => strtotime("2026-12-10 $s");
+
+// ── 取得 ──
+$serve('alpha', 'tok-a');
+$serve('beta', 'tok-b');
+$serve('quiet', 'tok-q');
+$r = $monitor->run(null, false, $t('07:30'));
+$check('fetch: all ok',                    array_column($r, 'status') === ['ok', 'ok', 'ok']);
+$check('fetch: hours since midnight',      file_get_contents("$tmp/fake/alpha.hours") === '8');
+$check('fetch: trailing / in url ok',      $r['beta']['status'] === 'ok');
+$check('screen: no mail, no cron mark',    $mailCount() === 0 && $store->meta('last_cron') === null);
+
+$serve('alpha', 'other');
+$check('fetch: wrong token → down + hint', str_contains($monitor->run(['alpha'], false, $t('07:31'))['alpha']['message'], 'HEALTH_IPS'));
+$serve('alpha', 'tok-a', [], ['raw' => '<html>login</html>']);
+$check('fetch: not JSON → down',           $monitor->run(['alpha'], false, $t('07:32'))['alpha']['message'] === 'JSON ではない応答です');
+$serve('alpha', 'tok-a', ['v' => 2]);
+$check('fetch: other version → down',      str_contains($monitor->run(['alpha'], false, $t('07:33'))['alpha']['message'], 'v=2'));
+$check('fetch: no server → down',          Fetcher::fetchAll(['x' => ['url' => 'http://127.0.0.1:1', 'token' => 't']], 1, 2)['x']['ok'] === false);
+$serve('alpha', 'tok-a');
+
+// ── エラー: 1 種類 1 日 1 通 ──
+$err = $group('error', '送信失敗 <email> #', 2, '2026-12-10 09:10:00', 'e1');
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 2, 'warning' => 0, 'unparsed' => 0, 'top' => [$err]]]);
+$monitor->run(null, true, $t('07:40'));
+$m = $lastMail();
+$check('error: mailed',                    $mailCount() === 1 && $m['subject'] === '[mimamori] エラー: アルファ' && str_contains($m['body'], '■ アルファ（alpha）'));
+$check('error: NEW + line + link',         str_contains($m['body'], '[NEW] 送信失敗 <email> # ×2') && str_contains($m['body'], 'https://mimamori.example.jp/?site=alpha'));
+$check('error: cron marked',               $store->meta('last_cron') === '2026-12-10 07:40:00');
+$monitor->run(null, true, $t('08:40'));
+$check('error: same kind not again',       $mentions('送信失敗') === 1);
+$err2 = $group('error', 'PDOException: locked', 1, '2026-12-10 09:20:00', 'e2');
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 3, 'warning' => 0, 'unparsed' => 0, 'top' => [$err, $err2]]]);
+$before = $mailCount();
+$monitor->run(null, true, $t('09:40'));
+$body = $lastMail()['body'];
+$check('error: new kind mailed (only it)', $mailCount() === $before + 1 && str_contains($body, 'PDOException: locked') && !str_contains($body, '送信失敗'));
+$check('error: yesterday group ignored',   (function () use ($serve, $group, $monitor, $store, $t) {
+    $serve('quiet', 'tok-q', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '昨日の', 1, '2026-12-09 23:50:00')]]]);
+    $monitor->run(['quiet'], false, $t('00:30'));
+    return $store->issues('quiet', '2026-12-10') === [];
+})());
+
+// ── 日次の報告 ──
+$check('daily: sent once after 8:00',      count(array_filter($store->mails(100), fn($x) => str_contains($x['subject'], '日次'))) === 1);
+$daily = array_values(array_filter($store->mails(100), fn($x) => str_contains($x['subject'], '日次')))[0];
+$check('daily: lists every site',          str_contains($daily['body'], 'アルファ') && str_contains($daily['body'], 'ベータ') && str_contains($daily['body'], '通知なし'));
+$check('daily: subject counts problems',   str_contains($daily['subject'], '要確認 1'));
+
+// ── 警告が多い: 1 日 1 通 ──
+$warn = $group('warning', 'HTTP 403: Forbidden', 4, '2026-12-10 10:00:00', 'w1');
+$serve('beta', 'tok-b', ['status' => 'ok', 'log' => ['error' => 0, 'warning' => 4, 'unparsed' => 0, 'top' => [$warn]]]);
+$before = $mailCount();
+$monitor->run(['beta'], true, $t('10:40'));
+$check('warn: over limit → mail',          $mailCount() === $before + 1 && str_contains($lastMail()['body'], '警告が多くなっています（当日 4 件、上限 3 件）'));
+$check('warn: subject',                    $lastMail()['subject'] === '[mimamori] 警告多数: ベータ');
+$check('warn: lists top warnings',         str_contains($lastMail()['body'], 'HTTP 403: Forbidden ×4'));
+$monitor->run(['beta'], true, $t('11:40'));
+$check('warn: once a day',                 $mailCount() === $before + 1);
+$serve('beta', 'tok-b', ['status' => 'ok', 'log' => ['error' => 0, 'warning' => 2, 'unparsed' => 0, 'top' => [$group('warning', 'HTTP 404', 2, '2026-12-10 10:00:00')]]]);
+$serve('alpha', 'tok-a');
+$before = $mailCount();
+$monitor->run(null, true, $t('12:40'));
+$check('warn: under limit → stock only',   $mailCount() === $before && count($store->issues('beta', '2026-12-10')) === 2);
+
+// ── 応答なし → 復旧 ──
+unlink("$tmp/fake/alpha.json");
+$before = $mailCount();
+$monitor->run(['alpha'], true, $t('13:40'));
+$check('down: 1st time no mail',           $mailCount() === $before);
+$monitor->run(['alpha'], true, $t('14:40'));
+$check('down: 2nd time mail',              $mailCount() === $before + 1 && str_contains($lastMail()['body'], '応答なし（2 回続けて）: HTTP 500'));
+$monitor->run(['alpha'], true, $t('15:40'));
+$check('down: not repeated',               $mailCount() === $before + 1);
+$monitor->run(['alpha'], false, $t('15:50'));
+$check('down: screen does not count',      $store->state('alpha')['fail_count'] === 3);
+$serve('alpha', 'tok-a');
+$monitor->run(['alpha'], true, $t('16:40'));
+$check('down: recovered mail',             $mailCount() === $before + 2 && str_contains($lastMail()['body'], '復旧しました') && $lastMail()['subject'] === '[mimamori] 復旧: アルファ');
+
+// ── 通知しないサイト・DB・アプリの確認 ──
+$serve('quiet', 'tok-q', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', 'quiet err', 1, '2026-12-10 17:00:00')]]]);
+$before = $mailCount();
+$monitor->run(['quiet'], true, $t('17:40'));
+$check('notify false: recorded, no mail',  $mailCount() === $before && count($store->issues('quiet', '2026-12-10')) === 1);
+$serve('alpha', 'tok-a', ['status' => 'error', 'db' => ['status' => 'error', 'message' => 'unable to open'],
+    'checks' => ['backup' => ['status' => 'warn', 'hours' => 50]], 'log' => ['error' => 0, 'warning' => 0, 'unparsed' => 3, 'top' => []], 'maintenance' => true]);
+$monitor->run(['alpha'], true, $t('18:40'));
+$fps = array_column($store->issues('alpha', '2026-12-10'), 'fp');
+$check('extra: db / check / unparsed / maintenance', !array_diff(['db', 'check:backup', 'unparsed', 'maintenance'], $fps));
+$check('extra: db error mailed',           str_contains($lastMail()['body'], 'DB に接続できません: unable to open'));
+
+// ── 次の日: NEW と件数 ──
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '送信失敗 <email> #', 1, '2026-12-11 09:00:00', 'e1')]]]);
+$monitor->run(['alpha'], true, strtotime('2026-12-11 09:40'));
+$check('next day: mailed again, not NEW',  str_contains($lastMail()['body'], '送信失敗') && !str_contains($lastMail()['body'], '[NEW] 送信失敗'));
+$check('next day: past issues kept',       count($store->pastIssues('alpha', '2026-12-11', 7)) > 0);
+
+// ── 実際の送信（sendmail の代わりにファイルへ。washi/mail と同じヘッダー） ──
+$raw = "$tmp/sendmail.txt";
+file_put_contents("$tmp/sendmail.sh", "#!/bin/sh\necho \"$@\" > '$tmp/sendmail.args'\ncat > '$raw'\n");   // -f などの引数を記録して捨てる
+chmod("$tmp/sendmail.sh", 0755);
+$code = <<<'PHP'
+require $argv[1] . '/src/bootstrap.php';
+$c = ['mail_to' => ['you@example.jp', 'ops@example.jp'], 'mail_from' => 'mimamori@example.jp', 'mail_from_name' => '見守り',
+      'mail_driver' => 'mail', 'storage' => $argv[2]];
+$store = new Mimamori\Store($argv[2] . '/send.db');
+$ok = (new Mimamori\Mailer($c, $store))->send("[mimamori] エラー 1（1 サイト）\r\nBcc: x@evil", "本文 1 行目\n2 行目", time());
+$bad = (new Mimamori\Mailer(['mail_from' => 'a@b.jp, c@d.jp'] + $c, $store))->send('x', 'y', time());
+echo json_encode([$ok, $bad]);
+PHP;
+$out = shell_exec(escapeshellarg(PHP_BINARY) . ' -d ' . escapeshellarg("sendmail_path=$tmp/sendmail.sh") . ' -r ' . escapeshellarg($code) . ' '
+    . escapeshellarg(dirname(__DIR__)) . ' ' . escapeshellarg("$tmp/storage") . ' 2>/dev/null');
+$msg = (string)@file_get_contents($raw);
+[$head, $payload] = array_pad(explode("\r\n\r\n", $msg, 2), 2, '');
+$check('send: ok / bad from refused',      $out === '[true,false]');
+$check('send: envelope from (-f)',         str_contains((string)@file_get_contents("$tmp/sendmail.args"), '-fmimamori@example.jp'));
+$check('send: MIME + base64 headers',      str_contains($head, 'Content-Type: text/plain; charset=UTF-8') && str_contains($head, 'Content-Transfer-Encoding: base64'));
+$check('send: From name encoded',          str_contains($head, 'From: =?UTF-8?B?' . base64_encode('見守り') . '?= <mimamori@example.jp>'));
+$check('send: subject encoded, no inject', str_contains($head, 'Subject: =?UTF-8?B?') && !preg_match('/^Bcc:/mi', $head)
+                                           && str_contains(mb_decode_mimeheader((string)preg_replace('/\r\n /', '', explode("\r\n", substr($head, strpos($head, 'Subject:')))[0] . ' ' . (explode("\r\n", substr($head, strpos($head, 'Subject:')))[1] ?? ''))), 'Bcc: x@evil'));
+$check('send: body base64, 76 cols, CRLF', base64_decode(str_replace("\r\n", '', $payload)) === "本文 1 行目\r\n2 行目" && max(array_map('strlen', explode("\r\n", $payload))) <= 76);
+
+// ── 入口 ──
+$cfg = $config;
+$auth = fn(string $u, string $p) => ['REMOTE_ADDR' => '192.0.2.5', 'HTTP_AUTHORIZATION' => 'Basic ' . base64_encode("$u:$p")];
+$check('gate: ok',                         Gate::deny($cfg, $auth('admin', 'secret')) === null);
+$check('gate: PHP_AUTH_USER',              Gate::deny($cfg, ['REMOTE_ADDR' => '192.0.2.5', 'PHP_AUTH_USER' => 'admin', 'PHP_AUTH_PW' => 'secret']) === null);
+$check('gate: REDIRECT_ header (sakura)',  Gate::deny($cfg, ['REMOTE_ADDR' => '192.0.2.5', 'REDIRECT_HTTP_AUTHORIZATION' => 'Basic ' . base64_encode('admin:secret')]) === null);
+$check('gate: wrong password → 401',       Gate::deny($cfg, $auth('admin', 'nope'))[0] === 401);
+$check('gate: no credentials → 401',       (Gate::deny($cfg, ['REMOTE_ADDR' => '192.0.2.5'])[2]['WWW-Authenticate'] ?? '') !== '');
+$check('gate: other IP → 403',             Gate::deny($cfg, ['REMOTE_ADDR' => '198.51.100.1'] + $auth('admin', 'secret'))[0] === 403);
+$check('gate: IPv6 listed',                Gate::deny($cfg, ['REMOTE_ADDR' => '2001:db8::1'] + array_slice($auth('admin', 'secret'), 1)) === null);
+$check('gate: empty IPs → any IP',         Gate::deny(['allow_ips' => []] + $cfg, ['REMOTE_ADDR' => '198.51.100.1'] + $auth('admin', 'secret')) === null);
+$check('gate: no password set → nobody',   Gate::deny(['password_hash' => ''] + $cfg, $auth('admin', ''))[0] === 401);
+
+// ── 画面（HTTP 越し。トークンを出さない） ──
+$wport = $port + 1;
+$web = proc_open([PHP_BINARY, '-S', "127.0.0.1:$wport", '-t', dirname(__DIR__) . '/public'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+    $pipes2, null, ['MIMAMORI_CONFIG' => "$tmp/config.php"] + getenv());
+for ($i = 0; $i < 50 && !@fsockopen('127.0.0.1', $wport); $i++) usleep(100000);
+$get = function (string $path, ?string $user = 'admin:secret') use ($wport): array {
+    $ctx = stream_context_create(['http' => ['ignore_errors' => true, 'header' => $user ? 'Authorization: Basic ' . base64_encode($user) : '']]);
+    $body = (string)@file_get_contents("http://127.0.0.1:$wport$path", false, $ctx);
+    return [(int)substr($http_response_header[0] ?? '', 9, 3), $body];
+};
+$cfg2 = file_get_contents("$tmp/config.php");
+file_put_contents("$tmp/config.php", str_replace("'192.0.2.0/24'", "'127.0.0.1'", $cfg2));
+[$code, $html] = $get('/');
+$check('web: list 200',                    $code === 200 && str_contains($html, 'アルファ') && str_contains($html, '最近の通知'));
+$check('web: tokens not shown',            !str_contains($html, 'tok-a') && !str_contains($html, 'tok-b'));
+[$code, $html] = $get('/?site=alpha');
+$check('web: site detail',                 $code === 200 && str_contains($html, '当日の記録') && str_contains($html, '確認の履歴'));
+$check('web: unknown site 404',            $get('/?site=nope')[0] === 404);
+$check('web: no auth 401',                 $get('/', null)[0] === 401);
+$check('web: html escaped',                (function () use ($serve, $group, $get) {
+    $serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '<script>x</script>', 1, date('Y-m-d H:i:s'))]]]);
+    $html = $get('/?site=alpha')[1];
+    return str_contains($html, '&lt;script&gt;') && !str_contains($html, '<script>x');
+})());
+proc_terminate($web);
+
+echo "\npassed: $pass  failed: $fail\n";
+exit($fail ? 1 : 0);

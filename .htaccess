@@ -1,0 +1,22 @@
+# プロジェクト直下。置き方は 2 通りあり、どちらでも動く:
+#   A. サブドメインなどの公開フォルダを public/ にする      → このファイルは読まれない
+#   B. 公開フォルダの中にそのまま置く（example.com/apps/mimamori/） → ここで全リクエストを public/ へ内部転送する
+# どちらの場合も config.php・storage/・src/・bin/ は URL から届かない（B では public/ の外に転送されないため 404）。
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  # さくら（CGI 版 PHP）でもベーシック認証の情報が PHP に届くように渡す
+  RewriteCond %{HTTP:Authorization} .
+  RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+  # public/ 以外へのリクエストは public/ の中を見る（URL は変わらない）
+  # （パターンはこのフォルダからの相対。親のフォルダ名に public があっても影響しない）
+  RewriteRule ^public/ - [L]
+  RewriteRule ^(.*)$ public/$1 [L]
+</IfModule>
+
+# mod_rewrite が無いサーバーでは何も見せない（設定や記録を守るのを優先）
+<IfModule !mod_rewrite.c>
+  Require all denied
+</IfModule>
+
+Options -Indexes
