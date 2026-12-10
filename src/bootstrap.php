@@ -5,7 +5,7 @@
  */
 declare(strict_types=1);
 
-foreach (['Config', 'Gate', 'Store', 'Fetcher', 'Mailer', 'Monitor', 'View'] as $class) {
+foreach (['Config', 'Access', 'Gate', 'Store', 'Fetcher', 'Mailer', 'Monitor', 'View'] as $class) {
     require __DIR__ . "/$class.php";
 }
 

@@ -4,8 +4,8 @@ declare(strict_types=1);
 namespace Mimamori;
 
 /**
- * 画面の入口。IP 制限とベーシック認証を、どちらも PHP 側で確かめる（設定は config.php の 1 か所）。
- * user / password_hash が空なら誰も入れない（書き忘れで公開状態にしない）。
+ * 画面の入口。IP 制限とベーシック認証を、どちらも PHP 側で確かめる（設定は storage/access.json。画面の「入口の設定」で変える。Access）。
+ * user / password_hash が空なら誰も入れない（壊れた設定で公開状態にしない）。
  */
 final class Gate
 {
@@ -18,9 +18,10 @@ final class Gate
         }
         $challenge = ['WWW-Authenticate' => 'Basic realm="washi-mimamori", charset="UTF-8"'];
         if ($config['user'] === '' || $config['password_hash'] === '') {
-            return [401, 'config.php に user と password_hash を設定してください。', $challenge];
+            return [401, 'ユーザー名とパスワードが設定されていません。サーバーの storage/access.json を消すと初回の設定からやり直せます。', $challenge];
         }
         [$user, $pass] = self::credentials($server);
+        if ($user === '' && $pass === '') return [401, 'ユーザー名とパスワードを入力してください。', $challenge];
         if (!hash_equals((string)$config['user'], $user) || !password_verify($pass, (string)$config['password_hash'])) {
             return [401, 'ユーザー名かパスワードが違います。', $challenge];
         }
@@ -36,6 +37,15 @@ final class Gate
         $decoded = base64_decode(substr($header, 6), true);
         if ($decoded === false || !str_contains($decoded, ':')) return ['', ''];
         return explode(':', $decoded, 2);
+    }
+
+    /** 単一の IP か CIDR として読めるか（IPv4 / IPv6） */
+    public static function validEntry(string $entry): bool
+    {
+        [$net, $bits] = array_pad(explode('/', trim($entry), 2), 2, null);
+        $bin = @inet_pton($net);
+        if ($bin === false) return false;
+        return $bits === null || (ctype_digit($bits) && (int)$bits <= strlen($bin) * 8);
     }
 
     /** $ip が一覧（単一 IP か CIDR、IPv4 / IPv6）のどれかに含まれるか */

@@ -12,16 +12,23 @@ namespace Mimamori;
  *   （画面でも記録すると次の cron で同じ分をもう一度数えてしまう）。画面で見つけたエラーは次の cron で記録・通知される
  * - 通知の状態（応答なしの回数・通知済み）も cron だけが進める
  *
+ * - config のサイトごとの ignore（fp の一覧）は、画面・記録・件数・状態のどれからも外す（直せない既知のエラーで通知が埋もれないように）
+ * - Washi の応答に加えて、ここでも確かめる: SSL 証明書の残り日数・時差（tz）の違い・上位 10 件に入らなかったエラー
+ *
  * 通知（cron のとき。1 回の実行で 1 通にまとめる）:
  *   エラー        まだ知らせていない種類があればメール（同じ種類は 1 日 1 通）
  *   警告が多い    その日の定期確認で取れた警告の合計が warn_limit 以上で 1 日 1 通
  *   応答なし      down_after 回続いたら 1 通。復旧したら「復旧」を 1 通
  *   日次の報告    daily_report_hour 以降の最初の実行で、前回の報告からの全サイトのまとめを 1 通（異常が無くても）
+ * 「通知した」の記録は、メールを送れたときだけ残す（送れなければ次の実行でもう一度送る）。
+ * 終わったら heartbeat_url を GET する（外部の死活監視。監視サイト自体が止まったら外から知らせてもらう）。
  */
 final class Monitor
 {
-    public const LABELS = ['ok' => '正常', 'warn' => '警告', 'error' => 'エラー', 'down' => '応答なし'];
+    // 状態の呼び名（画面とメールで同じ）。warn を「注意」にするのは、ログの「警告」（件数）と紛らわしくしないため
+    public const LABELS = ['ok' => '正常', 'warn' => '注意', 'error' => 'エラー', 'down' => '応答なし'];
     public const MAX_DAYS = 7;
+    public const RANK = ['ok' => 0, 'warn' => 1, 'error' => 2, 'down' => 3];
 
     public function __construct(private array $config, private Store $store, private Mailer $mailer) {}
 
@@ -41,24 +48,32 @@ final class Monitor
         $fetched = $sites ? Fetcher::fetchAll($sites, $since, (int)$this->config['timeout'], $now) : [];
         $results = [];
         $sections = [];
-        $kinds = [];   // 件名用: 種類 => サイト名[]
+        $kinds = [];     // 件名用: 種類 => サイト名[]
+        $commits = [];   // 送れたら残す「通知した」の記録
         foreach ($sites as $key => $site) {
             $res = $fetched[$key];
             $result = $res['ok'] ? $this->recordHealthy($site, $res, $since[$key], $at, $notify) : $this->recordDown($site, $res, $since[$key], $at, $notify);
             $results[$key] = $result;
             if ($notify && $site['notify']) {
-                [$found, $text] = $this->notices($site, $result, $day, $at);
+                [$found, $text, $commit] = $this->notices($site, $result, $day, $at);
                 if ($text === '') continue;
                 $sections[] = $text;
+                $commits[] = $commit;
                 foreach ($found as $kind) $kinds[$kind][] = $site['name'];
             }
         }
 
         if ($notify) {
-            if ($sections) $this->mailer->send($this->subject($kinds), implode("\n\n", $sections) . $this->footer(), $now);
+            if ($sections && $this->mailer->send($this->subject($kinds), implode("\n\n", $sections) . $this->footer(), $now)) {
+                foreach ($commits as $commit) $commit();
+            }
             $this->dailyReport($results, $day, $now);
             $this->store->setMeta('last_cron', $at);
             $this->store->purge((int)$this->config['keep_days'], $now);
+            if ($this->config['heartbeat_url'] !== '') {
+                $error = Fetcher::ping($this->config['heartbeat_url'], (int)$this->config['timeout']);
+                $this->store->setMeta('heartbeat', $error === null ? "$at ok" : "$at $error");
+            }
         }
         return $results;
     }
@@ -71,15 +86,27 @@ final class Monitor
         return $last === null ? date('Y-m-d H:i:s', $now - 86400) : max($last, $floor);
     }
 
-    /** 応答が取れたとき。cron なら種類ごとの記録を残す */
+    /** 応答が取れたとき。cron なら確認の結果と種類ごとの記録を残す */
     private function recordHealthy(array $site, array $res, string $since, string $at, bool $cron): array
     {
         $data = $res['data'];
         $log = is_array($data['log'] ?? null) ? $data['log'] : null;
         $errors = (int)($log['error'] ?? 0);
         $warnings = (int)($log['warning'] ?? 0);
+        $certDays = $res['cert_expires'] ?? null ? (int)floor(($res['cert_expires'] - strtotime($at)) / 86400) : null;
 
-        $findings = $this->findings($data, $since, $at);
+        $findings = array_merge($this->findings($data, $since, $at), $this->ownFindings($data, $certDays, $at));
+        // ignore に書いた種類を外す。件数からも引き、状態は残ったものから決め直す
+        $ignored = array_values(array_filter($findings, fn($i) => in_array($i['fp'], $site['ignore'], true)));
+        $findings = array_values(array_filter($findings, fn($i) => !in_array($i['fp'], $site['ignore'], true)));
+        foreach ($ignored as $i) {
+            if (empty($i['log'])) continue;
+            if ($i['level'] === 'error') $errors = max(0, $errors - $i['count']);
+            else $warnings = max(0, $warnings - $i['count']);
+        }
+        $status = $ignored ? self::statusOf($findings, $errors)
+            : self::worse($data['status'], self::statusOf(array_filter($findings, fn($i) => !empty($i['own'])), 0));
+
         $new = 0;
         foreach ($findings as &$issue) {
             $issue['is_new'] = $cron ? $this->store->saveIssue($site['key'], substr($issue['last'], 0, 10), $issue) : !$this->store->isSeen($site['key'], $issue['fp']);
@@ -88,17 +115,36 @@ final class Monitor
         unset($issue);
         // 次の since はサイト側の時刻（時計のずれがあっても期間がつながる）
         $upto = is_string($data['checked_at'] ?? null) && ($t = strtotime($data['checked_at'])) !== false ? date('Y-m-d H:i:s', $t) : $at;
-        $this->store->addCheck($site['key'], $at, $cron ? 'cron' : 'screen', $data['status'], $errors, $warnings, $res['code'], '',
+        // 確認の履歴は定期確認の分だけ（画面を開くたびに足すと履歴が埋まる）
+        if ($cron) $this->store->addCheck($site['key'], $at, 'cron', $status, $errors, $warnings, $res['code'], '',
             json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), $upto);
-        return ['key' => $site['key'], 'name' => $site['name'], 'status' => $data['status'], 'errors' => $errors, 'warnings' => $warnings,
-            'new' => $new, 'message' => '', 'since' => $since, 'checked_at' => $at, 'ms' => $res['ms'], 'data' => $data, 'findings' => $findings];
+        return ['key' => $site['key'], 'name' => $site['name'], 'status' => $status, 'errors' => $errors, 'warnings' => $warnings,
+            'new' => $new, 'ignored' => count($ignored), 'cert_days' => $certDays, 'message' => '', 'since' => $since, 'checked_at' => $at,
+            'ms' => $res['ms'], 'data' => $data, 'findings' => $findings];
     }
 
     private function recordDown(array $site, array $res, string $since, string $at, bool $cron): array
     {
-        $this->store->addCheck($site['key'], $at, $cron ? 'cron' : 'screen', 'down', 0, 0, $res['code'], $res['error'], null, null);
+        if ($cron) $this->store->addCheck($site['key'], $at, 'cron', 'down', 0, 0, $res['code'], $res['error'], null, null);
         return ['key' => $site['key'], 'name' => $site['name'], 'status' => 'down', 'errors' => 0, 'warnings' => 0,
-            'new' => 0, 'message' => $res['error'], 'since' => $since, 'checked_at' => $at, 'ms' => $res['ms'], 'data' => null, 'findings' => []];
+            'new' => 0, 'ignored' => 0, 'cert_days' => null, 'message' => $res['error'], 'since' => $since, 'checked_at' => $at,
+            'ms' => $res['ms'], 'data' => null, 'findings' => []];
+    }
+
+    /** 残った種類から状態を決める。ログの警告（403 / 404 など）は Washi と同じく状態を変えない */
+    private static function statusOf(iterable $findings, int $errors): string
+    {
+        $status = $errors > 0 ? 'error' : 'ok';
+        foreach ($findings as $i) {
+            if (!empty($i['log']) && $i['level'] !== 'error') continue;
+            $status = self::worse($status, $i['level'] === 'error' ? 'error' : 'warn');
+        }
+        return $status;
+    }
+
+    public static function worse(string $a, string $b): string
+    {
+        return (self::RANK[$b] ?? 0) > (self::RANK[$a] ?? 0) ? $b : $a;
     }
 
     /**
@@ -113,9 +159,15 @@ final class Monitor
             $last = (string)($g['last'] ?? '');
             if (!in_array($g['level'] ?? '', ['error', 'warning'], true) || $last <= $since || !preg_match('/^\d{4}-\d\d-\d\d /', $last)) continue;
             $out[] = ['fp' => (string)$g['fp'], 'level' => $g['level'], 'message' => (string)$g['message'], 'count' => (int)$g['count'],
-                'first' => max((string)$g['first'], $since), 'last' => $last];
+                'first' => max((string)$g['first'], $since), 'last' => $last, 'log' => true];
         }
         $one = fn(string $fp, string $level, string $message) => ['fp' => $fp, 'level' => $level, 'message' => $message, 'count' => 1, 'first' => $at, 'last' => $at];
+        // 上位 10 件に入らなかったエラー（種類が多いとき）。件数の合計と上位の合計の差
+        $listed = array_sum(array_map(fn($g) => ($g['level'] ?? '') === 'error' ? (int)($g['count'] ?? 0) : 0, (array)($data['log']['top'] ?? [])));
+        if (($other = (int)($data['log']['error'] ?? 0) - $listed) > 0) {
+            $out[] = ['count' => $other, 'log' => true] + $one('error:other', 'error', "上位 10 件以外のエラー（種類が多いため、内容はサイトのログで確認してください）");
+        }
+        if (($data['log']['writable'] ?? true) === false) $out[] = $one('log:unwritable', 'error', 'ログを書き込めません（フォルダの権限・ディスクの空きを確認してください。エラーが記録されていない可能性があります）');
         if (($data['db']['status'] ?? '') === 'error') $out[] = $one('db', 'error', 'DB に接続できません: ' . ($data['db']['message'] ?? ''));
         foreach ((array)($data['checks'] ?? []) as $name => $c) {
             $status = $c['status'] ?? 'ok';
@@ -129,33 +181,50 @@ final class Monitor
         return $out;
     }
 
+    /** ここ（監視サイト）で確かめるもの。Washi の status には入っていないので、状態に足す（own） */
+    private function ownFindings(array $data, ?int $certDays, string $at): array
+    {
+        $out = [];
+        $one = fn(string $fp, string $level, string $message) => ['fp' => $fp, 'level' => $level, 'message' => $message, 'count' => 1, 'first' => $at, 'last' => $at, 'own' => true];
+        $warnDays = (int)$this->config['cert_warn_days'];
+        if ($certDays !== null && $warnDays > 0 && $certDays <= $warnDays) {
+            $out[] = $one('cert', 'error', "SSL 証明書の期限まで残り {$certDays} 日（自動更新が止まっていないか確認してください）");
+        }
+        $local = date('P', (int)strtotime($at));
+        if (is_string($data['tz'] ?? null) && $data['tz'] !== $local) {
+            $out[] = $one('tz', 'warning', "時差が違います（サイト {$data['tz']}、監視サイト {$local}）。件数の期間がずれるので timezone をそろえてください");
+        }
+        return $out;
+    }
+
     /**
-     * このサイトについて知らせること。通知の状態もここで進める
-     * @return array{0: list<string>, 1: string} [知らせる種類（件名用）, 本文。無ければ '']
+     * このサイトについて知らせること。応答なしの回数はここで進めるが、「通知した」の記録は返す関数を呼んだとき（送れたとき）だけ残す
+     * @return array{0: list<string>, 1: string, 2: ?callable} [知らせる種類（件名用）, 本文。無ければ '', 送れたら呼ぶ関数]
      */
     private function notices(array $site, array $result, string $day, string $at): array
     {
         $state = $this->store->state($site['key']);
         $lines = [];
         $kinds = [];
+        $after = [];    // 送れたら state に入れるもの
+        $errors = [];   // 送れたら通知済みにするエラー
         if ($result['status'] === 'down') {
             $state['fail_count']++;
             if ($state['fail_count'] >= (int)$this->config['down_after'] && !$state['down_notified']) {
                 $lines[] = "応答なし（{$state['fail_count']} 回続けて）: {$result['message']}";
                 $kinds[] = '応答なし';
-                $state['down_notified'] = 1;
+                $after['down_notified'] = 1;
             }
         } else {
-            if ($state['down_notified']) { $lines[] = '復旧しました'; $kinds[] = '復旧'; }
+            if ($state['down_notified']) { $lines[] = '復旧しました'; $kinds[] = '復旧'; $after['down_notified'] = 0; }
             $state['fail_count'] = 0;
-            $state['down_notified'] = 0;
 
-            $errors = $this->store->unnotifiedErrors($site['key'], substr($result['since'], 0, 10));
+            $errors = array_values(array_filter($this->store->unnotifiedErrors($site['key'], substr($result['since'], 0, 10)),
+                fn($e) => !in_array($e['fp'], $site['ignore'], true)));
             if ($errors) {
                 $lines[] = 'エラー（' . substr($result['since'], 5, 11) . ' 以降 ' . $result['errors'] . ' 件）';
                 $kinds[] = 'エラー';
                 foreach ($errors as $e) $lines[] = '  ' . $this->issueLine($e);
-                $this->store->markNotified($site['key'], $errors, $at);
             }
             $limit = $site['warn_limit'];
             $warnings = $this->warningsToday($site['key'], $day);
@@ -163,15 +232,20 @@ final class Monitor
                 $lines[] = "警告が多くなっています（今日の定期確認で計 {$warnings} 件、上限 {$limit} 件）";
                 $kinds[] = '警告多数';
                 $from = min($result['since'], "$day 00:00:00");
-                $warns = array_filter($this->store->recentIssues($site['key'], $day, 2), fn($i) => $i['level'] === 'warning' && $i['last'] > $from);
+                $warns = array_filter($this->store->recentIssues($site['key'], $day, 2),
+                    fn($i) => $i['level'] === 'warning' && $i['last'] > $from && !in_array($i['fp'], $site['ignore'], true));
                 usort($warns, fn($a, $b) => $b['count'] <=> $a['count']);
                 foreach (array_slice($warns, 0, 5) as $w) $lines[] = '  ' . $this->issueLine($w);
-                $state['warn_day'] = $day;
+                $after['warn_day'] = $day;
             }
         }
         $this->store->saveState($state);
-        if (!$lines) return [[], ''];
-        return [$kinds, "■ {$site['name']}（{$site['key']}）\n" . implode("\n", $lines) . "\n" . $this->siteLink($site['key'])];
+        if (!$lines) return [[], '', null];
+        $commit = function () use ($site, $after, $errors, $at): void {
+            if ($after) $this->store->saveState($after + $this->store->state($site['key']));
+            if ($errors) $this->store->markNotified($site['key'], $errors, $at);
+        };
+        return [$kinds, "■ {$site['name']}（{$site['key']}）\n" . implode("\n", $lines) . "\n" . $this->siteLink($site['key']), $commit];
     }
 
     /** その日の定期確認で取れた警告の合計（各回の期間は重ならない） */
@@ -226,12 +300,13 @@ final class Monitor
             if ($status !== 'ok') $bad++;
             $new = $this->store->newSince($r['key'], $from);
             $line = sprintf('%-6s %s（%s）', self::LABELS[$status], $r['name'], $r['key']);
-            $line .= $r['status'] === 'down' ? "  {$r['message']}" : "  エラー {$sum['errors']} / 警告 {$sum['warnings']}" . ($over ? '（上限超え）' : '') . ($new ? " / NEW {$new}" : '');
+            $line .= $r['status'] === 'down' ? "  {$r['message']}" : "  エラー {$sum['errors']} / 警告 {$sum['warnings']}" . ($over ? '（上限超え）' : '') . ($new ? " / NEW {$new}" : '')
+                . ($r['cert_days'] !== null && $r['cert_days'] <= (int)$this->config['cert_warn_days'] ? " / SSL 残り {$r['cert_days']} 日" : '');
             $lines[] = $line;
         }
         $subject = $this->withPrefix(sprintf('日次 %s 全%dサイト %s', $day, count($results), $bad ? "要確認 $bad" : '異常なし'));
         $head = '期間: ' . substr($from, 0, 16) . ' 〜 ' . substr($at, 0, 16);
-        $this->mailer->send($subject, $head . "\n\n" . implode("\n", $lines) . $this->footer(), $now);
+        if (!$this->mailer->send($subject, $head . "\n\n" . implode("\n", $lines) . $this->footer(), $now)) return;   // 送れなければ次の実行で
         $this->store->setMeta('daily_report', $day);
         $this->store->setMeta('daily_report_at', $at);
     }

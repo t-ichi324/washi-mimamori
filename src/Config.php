@@ -22,11 +22,14 @@ final class Config
         'daily_report_hour' => 8,          // この時刻以降の最初の定期確認で日次の報告を送る。null で送らない
         'screen_hours'      => 24,         // 画面に出す件数の期間（直近 N 時間。1〜168）
         'timeout'           => 10,         // 1 サイトの取得の上限（秒）
-        'allow_ips'         => [],         // 画面を開ける IP / CIDR。空なら IP では絞らない
+        // 以前の版の画面の入口。今は storage/access.json（Access）。書いてあれば最初に読んだときにそちらへ移す
+        'allow_ips'         => [],
         'user'              => '',
-        'password_hash'     => '',         // password_hash() の値。user と両方空なら誰も入れない
+        'password_hash'     => '',
         'keep_days'         => 90,         // 確認結果・警告の記録・送信履歴を残す日数
         'site_url'          => '',         // メールに載せる画面の URL
+        'cert_warn_days'    => 14,         // https のサイトの SSL 証明書の残りがこの日数以下でエラー（1 日 1 通）。0 で見ない
+        'heartbeat_url'     => '',         // 定期確認が終わるたびに GET する URL（外部の死活監視。監視サイト自体が止まったら外から知らせてもらう）
         'timezone'          => 'Asia/Tokyo',
         'storage'           => '',         // 空ならプロジェクト直下の storage/
     ];
@@ -64,10 +67,13 @@ final class Config
                 'token'      => (string)$site['token'],
                 'warn_limit' => (int)($site['warn_limit'] ?? $config['warn_limit']),
                 'notify'     => (bool)($site['notify'] ?? true),
+                'ignore'     => array_values(array_filter(array_map(fn($fp) => trim((string)$fp), (array)($site['ignore'] ?? [])), 'strlen')),
             ];
         }
         $config['sites'] = $sites;
         $config['mail_to'] = array_values(array_filter(array_map('trim', (array)$config['mail_to']), 'strlen'));
+        $config['cert_warn_days'] = max(0, (int)$config['cert_warn_days']);
+        $config['heartbeat_url'] = trim((string)$config['heartbeat_url']);
         $config['allow_ips'] = array_values(array_filter(array_map('trim', (array)$config['allow_ips']), 'strlen'));
         return $config;
     }

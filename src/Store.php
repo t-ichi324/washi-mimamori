@@ -6,7 +6,7 @@ namespace Mimamori;
 /**
  * 記録の保存先（SQLite 1 ファイル。表は初回に自動で作る）。
  *
- *   checks  確認 1 回 1 行（状態・件数・取得した JSON）。source: cron / screen、upto: サイト側の checked_at（次の since）
+ *   checks  定期確認 1 回 1 行（状態・件数・取得した JSON）。source: cron（以前の版は画面の分 screen も残していた）、upto: サイト側の checked_at（次の since）
  *   issues  エラー・警告の種類（fp）ごと、日ごとの記録（最終発生の日に入れる）。cron の分だけ。通知したら notified_at
  *   seen    その種類を初めて見た日（NEW の判定）。消さない
  *   state   サイトごとの通知の状態（応答なしの連続回数・警告上限の通知日）
@@ -77,16 +77,27 @@ final class Store
         return $this->value('SELECT 1 FROM seen WHERE site = ? AND fp = ?', [$site, $fp]) !== null;
     }
 
-    /** サイトごとの最新の確認 */
-    public function latestChecks(): array
-    {
-        $rows = $this->all('SELECT c.* FROM checks c JOIN (SELECT site, MAX(id) id FROM checks GROUP BY site) m ON c.id = m.id');
-        return array_column($rows, null, 'site');
-    }
-
+    /** 定期確認の履歴（新しい順）。以前は画面で開いた分も残していたので、それは除く */
     public function checks(string $site, int $limit): array
     {
-        return $this->all('SELECT * FROM checks WHERE site = ? ORDER BY id DESC LIMIT ' . $limit, [$site]);
+        return $this->all("SELECT * FROM checks WHERE site = ? AND source = 'cron' ORDER BY id DESC LIMIT " . $limit, [$site]);
+    }
+
+    /**
+     * 日ごとのまとめ（$fromDay 以降、定期確認の分）。一覧の「7 日」の表示用
+     * @return array<string, array<string, array{errors: int, warnings: int, down: int, checks: int}>> サイト => 日 => まとめ
+     */
+    public function daily(string $fromDay): array
+    {
+        $out = [];
+        foreach ($this->all(<<<'SQL'
+            SELECT site, substr(checked_at, 1, 10) day, SUM(errors) errors, SUM(warnings) warnings, SUM(status = 'down') down,
+                SUM(status = 'error') bad, SUM(status = 'warn') warn, COUNT(*) checks
+            FROM checks WHERE source = 'cron' AND checked_at >= ? GROUP BY site, day
+            SQL, [$fromDay]) as $r) {
+            $out[$r['site']][$r['day']] = array_map('intval', array_diff_key($r, ['site' => 1, 'day' => 1]));
+        }
+        return $out;
     }
 
     /**

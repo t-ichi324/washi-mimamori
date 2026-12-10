@@ -5,7 +5,7 @@
  */
 declare(strict_types=1);
 
-use Mimamori\{Config, Fetcher, Gate, Mailer, Monitor, Store};
+use Mimamori\{Access, Config, Fetcher, Gate, Mailer, Monitor, Store};
 
 require dirname(__DIR__) . '/src/bootstrap.php';
 
@@ -73,7 +73,8 @@ $serve('alpha', 'tok-a', [], ['raw' => '<html>login</html>']);
 $check('fetch: not JSON → down',           $monitor->run(['alpha'], false, $t('07:32'))['alpha']['message'] === 'JSON ではない応答です');
 $serve('alpha', 'tok-a', ['v' => 2]);
 $check('fetch: other version → down',      str_contains($monitor->run(['alpha'], false, $t('07:33'))['alpha']['message'], 'v=2'));
-$check('fetch: no server → down',          Fetcher::fetchAll(['x' => ['url' => 'http://127.0.0.1:1', 'token' => 't']], [], 2)['x']['ok'] === false);
+$res = Fetcher::fetchAll(['x' => ['url' => 'http://127.0.0.1:1', 'token' => 't']], [], 2)['x'];
+$check('fetch: no server → down + reason', $res['ok'] === false && preg_match('/^接続できません（.+）$/u', $res['error']) === 1);
 $serve('alpha', 'tok-a');
 
 // ── エラー: 1 種類 1 日 1 通 ──
@@ -248,6 +249,73 @@ $check('send: subject encoded, no inject', str_contains($head, 'Subject: =?UTF-8
                                            && str_contains(mb_decode_mimeheader((string)preg_replace('/\r\n /', '', explode("\r\n", substr($head, strpos($head, 'Subject:')))[0] . ' ' . (explode("\r\n", substr($head, strpos($head, 'Subject:')))[1] ?? ''))), 'Bcc: x@evil'));
 $check('send: body base64, 76 cols, CRLF', base64_decode(str_replace("\r\n", '', $payload)) === "本文 1 行目\r\n2 行目" && max(array_map('strlen', explode("\r\n", $payload))) <= 76);
 
+// ── 送れなかったら次の実行で送り直す（別の記録で。mail.log をフォルダにして書けなくする） ──
+mkdir("$tmp/storage4");
+mkdir("$tmp/storage4/mail.log");
+$c4 = ['storage' => "$tmp/storage4", 'daily_report_hour' => 8, 'heartbeat_url' => "$base/ping"] + $config;
+$store4 = new Store("$tmp/storage4/mimamori.db");
+$m4 = new Monitor($c4, $store4, new Mailer($c4, $store4));
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['top' => [$group('error', '送れないとき', 1, '2026-12-10 08:50:00', 'f1')]]]);
+$m4->run(['alpha'], true, $t('09:00'));
+$check('retry: failed mail recorded',      ($store4->mails(1)[0]['ok'] ?? 1) == 0 && $store4->issues('alpha', '2026-12-10')[0]['notified_at'] === null);
+$check('retry: daily not marked sent',     $store4->meta('daily_report') === null);
+$check('heartbeat: pinged after cron',     @file_get_contents("$tmp/fake/ping") === '1' && str_ends_with((string)$store4->meta('heartbeat'), ' ok'));
+rmdir("$tmp/storage4/mail.log");
+$serve('alpha', 'tok-a');
+$m4->run(['alpha'], true, $t('10:00'));
+$okMails = array_values(array_filter($store4->mails(100), fn($x) => $x['ok'] == 1));
+$check('retry: sent on next run',          count(array_filter($okMails, fn($x) => str_contains($x['body'], '送れないとき'))) === 1
+                                           && $store4->issues('alpha', '2026-12-10')[0]['notified_at'] !== null);
+$check('retry: daily sent on next run',    count(array_filter($okMails, fn($x) => str_contains($x['subject'], '日次'))) === 1);
+unlink("$tmp/fake/alpha.json");
+unlink("$tmp/storage4/mail.log");
+mkdir("$tmp/storage4/mail.log");
+$m4->run(['alpha'], true, $t('11:00'));
+$m4->run(['alpha'], true, $t('12:00'));
+$check('retry: down mail failed, not marked', (int)$store4->state('alpha')['down_notified'] === 0 && (int)$store4->state('alpha')['fail_count'] === 2);
+rmdir("$tmp/storage4/mail.log");
+$m4->run(['alpha'], true, $t('13:00'));
+$check('retry: down mailed later',         str_contains($store4->mails(1)[0]['body'], '応答なし（3 回続けて）') && (int)$store4->state('alpha')['down_notified'] === 1);
+$serve('alpha', 'tok-a');
+$check('heartbeat: unreachable → noted',   (function () use ($c4, $store4, $t) {
+    $c = ['heartbeat_url' => 'http://127.0.0.1:1/'] + $c4;
+    (new Monitor($c, $store4, new Mailer($c, $store4)))->run(['alpha'], true, $t('14:00'));
+    return str_contains((string)$store4->meta('heartbeat'), '接続できません');
+})());
+
+// ── ここで確かめるもの: 上位 10 件以外・ログに書けない・時差・無視・証明書 ──
+mkdir("$tmp/storage5");
+$c5 = ['storage' => "$tmp/storage5", 'daily_report_hour' => null] + $config;
+$c5['sites']['beta']['ignore'] = ['w404', 'e-known'];
+$store5 = new Store("$tmp/storage5/mimamori.db");
+$m5 = new Monitor($c5, $store5, new Mailer($c5, $store5));
+$serve('alpha', 'tok-a', ['status' => 'error', 'tz' => '+00:00',
+    'log' => ['error' => 5, 'warning' => 0, 'unparsed' => 0, 'writable' => false, 'top' => [$group('error', '上位のエラー', 2, '2026-12-10 08:50:00', 'top1')]]], ['ignore_since' => true]);
+$r = $m5->run(['alpha'], true, $t('09:00'))['alpha'];
+$fps = array_column($r['findings'], 'count', 'fp');
+$check('own: other errors (5 - 2)',        ($fps['error:other'] ?? 0) === 3);
+$check('own: log not writable → error',    isset($fps['log:unwritable']) && $r['status'] === 'error');
+$check('own: tz differs → warning',        isset($fps['tz']) && str_contains($r['findings'][array_search('tz', array_column($r['findings'], 'fp'))]['message'], '+00:00'));
+$check('own: other errors mailed',         (bool)preg_match('/上位 10 件以外のエラー.* ×3/u', $store5->mails(1)[0]['body']));
+$serve('beta', 'tok-b', ['status' => 'error', 'log' => ['top' => [
+    $group('error', '直せない外部のエラー', 2, '2026-12-10 08:55:00', 'e-known'), $group('warning', 'HTTP 404', 9, '2026-12-10 08:56:00', 'w404'),
+    $group('warning', 'HTTP 403', 1, '2026-12-10 08:57:00', 'w403')]]]);
+$before = count($store5->mails(100));
+$r = $m5->run(['beta'], true, $t('09:10'))['beta'];
+$check('ignore: status from the rest',     $r['status'] === 'ok' && $r['errors'] === 0 && $r['warnings'] === 1 && $r['ignored'] === 2);
+$check('ignore: not recorded, no mail',    array_column($store5->issues('beta', '2026-12-10'), 'fp') === ['w403'] && count($store5->mails(100)) === $before);
+$check('ignore: not in warn limit total',  $store5->totals('beta', '2026-12-09 23:59:59')['warnings'] === 1);
+$check('cert: expire date parsed',         Fetcher::certExpires([['Expire date' => 'Feb 22 23:59:59 2027 GMT']]) === gmmktime(23, 59, 59, 2, 22, 2027)
+                                           && Fetcher::certExpires(false) === null && Fetcher::certExpires([[]]) === null);
+$check('screen: no history rows',          (function () use ($m5, $store5, $t) {
+    $n = count($store5->checks('alpha', 100));
+    $m5->run(['alpha'], false, $t('09:20'));
+    return count($store5->checks('alpha', 100)) === $n;
+})());
+$check('daily: summary by day',            ($store5->daily('2026-12-04')['alpha']['2026-12-10'] ?? [])['errors'] === 5);
+$serve('alpha', 'tok-a');
+$serve('beta', 'tok-b');
+
 // ── 入口 ──
 $cfg = $config;
 $auth = fn(string $u, string $p) => ['REMOTE_ADDR' => '192.0.2.5', 'HTTP_AUTHORIZATION' => 'Basic ' . base64_encode("$u:$p")];
@@ -261,23 +329,61 @@ $check('gate: IPv6 listed',                Gate::deny($cfg, ['REMOTE_ADDR' => '2
 $check('gate: empty IPs → any IP',         Gate::deny(['allow_ips' => []] + $cfg, ['REMOTE_ADDR' => '198.51.100.1'] + $auth('admin', 'secret')) === null);
 $check('gate: no password set → nobody',   Gate::deny(['password_hash' => ''] + $cfg, $auth('admin', ''))[0] === 401);
 
+// ── 入口の設定の確かめ ──
+$v = fn(string $ips, string $pw = 'password1', string $user = 'admin') => Access::validate($user, $pw, $pw, $ips, '192.0.2.5', true)[2];
+$check('access: valid',                    $v("192.0.2.0/24\n2001:db8::/32, 203.0.113.1") === []);
+$check('access: short password',           count($v('', 'short')) === 1);
+$check('access: bad IP / CIDR',            count($v('192.0.2.300')) === 1 && count($v('192.0.2.0/33')) === 1 && count($v("192.0.2.5\n10.0.0.0/99")) === 1);
+$check('access: lock-out refused',         str_contains(implode('', $v('198.51.100.1')), '今の IP'));
+$check('access: user without : / space',   count($v('', 'password1', 'a:b')) === 1 && count($v('', 'password1', 'a b')) === 1);
+$check('access: password optional on edit', Access::validate('admin', '', '', '', '192.0.2.5', false)[2] === []);
+$check('access: same origin',              Access::sameOrigin(['HTTP_ORIGIN' => 'https://m.example.jp', 'HTTP_HOST' => 'm.example.jp'])
+                                           && !Access::sameOrigin(['HTTP_ORIGIN' => 'https://evil.example', 'HTTP_HOST' => 'm.example.jp'])
+                                           && !Access::sameOrigin(['HTTP_SEC_FETCH_SITE' => 'cross-site', 'HTTP_HOST' => 'm.example.jp'])
+                                           && Access::sameOrigin(['HTTP_HOST' => 'm.example.jp'])
+                                           && Access::sameOrigin(['HTTP_ORIGIN' => 'null', 'HTTP_SEC_FETCH_SITE' => 'same-origin', 'HTTP_HOST' => 'm.example.jp'])
+                                           && !Access::sameOrigin(['HTTP_ORIGIN' => 'null', 'HTTP_HOST' => 'm.example.jp']));
+$check('web: referrer policy keeps Origin', (function () use ($tmp) {
+    return str_contains((string)file_get_contents(dirname(__DIR__) . '/public/index.php'), "Referrer-Policy: same-origin");
+})());
+mkdir("$tmp/storage6");
+$c6 = ['storage' => "$tmp/storage6"] + $config;
+$a6 = Access::load($c6);
+$check('access: moved from config.php',    $a6['user'] === 'admin' && password_verify('secret', $a6['password_hash']) && $a6['allow_ips'] === ['192.0.2.0/24', '2001:db8::1']
+                                           && is_file("$tmp/storage6/access.json") && (fileperms("$tmp/storage6/access.json") & 0777) === 0600 && strlen($a6['secret']) === 64);
+$check('access: none → null',              Access::load(['storage' => "$tmp/storage6/none", 'user' => '', 'password_hash' => '']) === null);
+
 // ── 画面（HTTP 越し。トークンを出さない） ──
 $wport = $port + 1;
 $web = proc_open([PHP_BINARY, '-S', "127.0.0.1:$wport", '-t', dirname(__DIR__) . '/public'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
     $pipes2, null, ['MIMAMORI_CONFIG' => "$tmp/config.php"] + getenv());
 for ($i = 0; $i < 50 && !@fsockopen('127.0.0.1', $wport); $i++) usleep(100000);
-$get = function (string $path, ?string $user = 'admin:secret') use ($wport): array {
-    $ctx = stream_context_create(['http' => ['ignore_errors' => true, 'header' => $user ? 'Authorization: Basic ' . base64_encode($user) : '']]);
-    $body = (string)@file_get_contents("http://127.0.0.1:$wport$path", false, $ctx);
+$request = function (int $port, string $path, ?string $user = 'admin:secret', ?array $form = null, array $headers = []): array {
+    if ($user) $headers[] = 'Authorization: Basic ' . base64_encode($user);
+    $http = ['ignore_errors' => true, 'header' => $headers];
+    if ($form !== null) $http += ['method' => 'POST', 'content' => http_build_query($form)] and $http['header'][] = 'Content-Type: application/x-www-form-urlencoded';
+    $body = (string)@file_get_contents("http://127.0.0.1:$port$path", false, stream_context_create(['http' => $http]));
     return [(int)substr($http_response_header[0] ?? '', 9, 3), $body];
 };
+$get = fn(string $path, ?string $user = 'admin:secret') => $request($wport, $path, $user);
+$post = fn(string $path, array $form, string $user = 'admin:secret', array $headers = []) => $request($wport, $path, $user, $form, $headers);
 $cfg2 = file_get_contents("$tmp/config.php");
 file_put_contents("$tmp/config.php", str_replace("'192.0.2.0/24'", "'127.0.0.1'", $cfg2));
 [$code, $html] = $get('/');
 $check('web: list 200',                    $code === 200 && str_contains($html, 'アルファ') && str_contains($html, '最近の通知'));
 $check('web: tokens not shown',            !str_contains($html, 'tok-a') && !str_contains($html, 'tok-b'));
+$check('web: 7-day cells + site link',     substr_count($html, '<rect ') === 21 && str_contains($html, 'target="_blank" rel="noopener noreferrer"'));
+$serve('beta', 'tok-b', ['status' => 'error', 'log' => ['top' => [$group('error', '並び順', 1, '2099-12-31 00:00:00')]]]);
+$html = $get('/')[1];
+$check('web: worst first',                 strpos($html, 'ベータ') < strpos($html, 'アルファ'));
+$serve('beta', 'tok-b');
 [$code, $html] = $get('/?site=alpha');
 $check('web: site detail',                 $code === 200 && str_contains($html, '直近 24 時間') && str_contains($html, '直近 7 日の記録') && str_contains($html, '確認の履歴'));
+[$code, $html] = $get('/?page=settings');
+$check('web: settings page, no secrets',   $code === 200 && str_contains($html, '見守るサイト（3）') && str_contains($html, 'cron の登録のしかた')
+                                           && !str_contains($html, 'tok-a') && !str_contains($html, '$2y$'));
+[$code, $html] = $get('/?page=mails');
+$check('web: mails page',                  $code === 200 && str_contains($html, '通知の履歴') && str_contains($html, '<details>'));
 $check('web: unknown site 404',            $get('/?site=nope')[0] === 404);
 $check('web: no auth 401',                 $get('/', null)[0] === 401);
 $check('web: html escaped',                (function () use ($serve, $group, $get) {
@@ -285,7 +391,40 @@ $check('web: html escaped',                (function () use ($serve, $group, $ge
     $html = $get('/?site=alpha')[1];
     return str_contains($html, '&lt;script&gt;') && !str_contains($html, '<script>x');
 })());
+
+// 入口の設定（config.php から移した分を変える）
+[$code, $html] = $get('/?page=access');
+preg_match('/name="token" value="([0-9a-f]+)"/', $html, $tm);
+$token = $tm[1] ?? '';
+$form = ['token' => $token, 'user' => 'admin', 'password' => '', 'password_confirm' => '', 'allow_ips' => '127.0.0.1', 'current_password' => 'secret'];
+$check('web: access form + token',         $code === 200 && $token !== '' && str_contains($html, '127.0.0.1') && !str_contains($html, '$2y$'));
+$check('web: access bad token → 403',      $post('/?page=access', ['token' => 'x'] + $form)[0] === 403);
+$check('web: access other site → 403',     $post('/?page=access', $form, 'admin:secret', ['Origin: https://evil.example'])[0] === 403);
+$check('web: access wrong current pw',     str_contains($post('/?page=access', ['current_password' => 'nope'] + $form)[1], '今のパスワードが違います'));
+$check('web: access lock-out refused',     str_contains($post('/?page=access', ['allow_ips' => '198.51.100.1'] + $form)[1], '今の IP（127.0.0.1）'));
+[$code, $html] = $post('/?page=access', ['password' => 'new-password', 'password_confirm' => 'new-password'] + $form, 'admin:secret', ["Origin: http://127.0.0.1:$wport"]);
+$check('web: access saved → relogin',      $code === 200 && str_contains($html, '保存しました') && str_contains($html, '新しいユーザー名とパスワード'));
+$check('web: old password 401, new 200',   $get('/')[0] === 401 && $get('/', 'admin:new-password')[0] === 200);
 proc_terminate($web);
+
+// 初回の設定（access.json も config.php の user も無い）
+mkdir("$tmp/storage7");
+file_put_contents("$tmp/config7.php", '<?php return ' . var_export(['sites' => [], 'storage' => "$tmp/storage7"], true) . ';');
+$sport = $port + 2;
+$web7 = proc_open([PHP_BINARY, '-S', "127.0.0.1:$sport", '-t', dirname(__DIR__) . '/public'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+    $pipes3, null, ['MIMAMORI_CONFIG' => "$tmp/config7.php"] + getenv());
+for ($i = 0; $i < 50 && !@fsockopen('127.0.0.1', $sport); $i++) usleep(100000);
+[$code, $html] = $request($sport, '/', null);
+$check('setup: shown without login',       $code === 200 && str_contains($html, '最初の設定') && str_contains($html, '127.0.0.1') && !str_contains($html, '<nav'));
+$setup = ['user' => 'owner', 'password' => 'first-pass', 'password_confirm' => 'first-pass', 'allow_ips' => '127.0.0.1'];
+$check('setup: browser form (Origin null)', $request($sport, '/?probe', null, ['password' => 'x'] + $setup, ['Origin: null', 'Sec-Fetch-Site: same-origin'])[0] === 200);
+$check('setup: other site → 403',          $request($sport, '/', null, $setup, ['Origin: https://evil.example'])[0] === 403 && !is_file("$tmp/storage7/access.json"));
+$check('setup: mismatch → error',          str_contains($request($sport, '/', null, ['password_confirm' => 'other-pass'] + $setup)[1], '一致しません') && !is_file("$tmp/storage7/access.json"));
+[$code, $html] = $request($sport, '/', null, $setup);
+$check('setup: saved',                     $code === 200 && str_contains($html, '保存しました') && is_file("$tmp/storage7/access.json"));
+$check('setup: then login required',       $request($sport, '/', null)[0] === 401 && $request($sport, '/', 'owner:first-pass')[0] === 200);
+$check('setup: not shown again',           $request($sport, '/', null, ['user' => 'evil'] + $setup)[0] === 401);
+proc_terminate($web7);
 
 echo "\npassed: $pass  failed: $fail\n";
 exit($fail ? 1 : 0);
