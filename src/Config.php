@@ -17,7 +17,7 @@ final class Config
         'mail_driver'       => 'mail',     // mail: mail() で送る（washi/mail と同じ送り方） / log: storage/mail.log に書くだけ（確認用）
         'mail_subject_prefix' => '[mimamori]', // 件名の頭。空なら付けない
         'mail_signature'    => 'washi-mimamori', // 本文の末尾（-- の下）。改行で複数行。site_url はその下に付く
-        'warn_limit'        => 50,         // 当日の警告がこれ以上でメール（1 日 1 通）。0 で通知しない
+        'warn_limit'        => 50,         // その日の定期確認で取れた警告の合計がこれ以上でメール（1 日 1 通）。0 で通知しない
         'down_after'        => 2,          // 応答なしがこの回数続いたらメール
         'daily_report_hour' => 8,          // この時刻以降の最初の定期確認で日次の報告を送る。null で送らない
         'timeout'           => 10,         // 1 サイトの取得の上限（秒）

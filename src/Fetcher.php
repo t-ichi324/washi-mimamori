@@ -6,6 +6,7 @@ namespace Mimamori;
 /**
  * 各サイトの /_health を同時に取りに行く（curl_multi。サイトが増えても待ち時間はほぼ 1 サイト分）。
  * トークンはヘッダ X-Health-Token で送る（URL に載せない）。リダイレクトは追わない（ログイン画面などへの転送は設定ミス）。
+ * 期間は ?since=（その時刻より後）。since を知らない古い Washi のために、同じ期間を覆う ?hours= も付ける（多めに返るので受け側で絞る）。
  */
 final class Fetcher
 {
@@ -13,14 +14,18 @@ final class Fetcher
 
     /**
      * @param array<string, array> $sites Config の sites
+     * @param array<string, string> $since サイトごとの開始（Y-m-d H:i:s。これより後を取る）
      * @return array<string, array{ok: bool, code: int, data: ?array, error: string, ms: int}>
      */
-    public static function fetchAll(array $sites, int $hours, int $timeout): array
+    public static function fetchAll(array $sites, array $since, int $timeout, ?int $now = null): array
     {
+        $now ??= time();
         $multi = curl_multi_init();
         $handles = [];
         foreach ($sites as $key => $site) {
-            $ch = curl_init($site['url'] . '/_health?hours=' . $hours);
+            $from = $since[$key] ?? date('Y-m-d H:i:s', $now - 86400);
+            $hours = max(1, min(168, (int)ceil(($now - (int)strtotime($from)) / 3600)));
+            $ch = curl_init($site['url'] . '/_health?' . http_build_query(['since' => $from, 'hours' => $hours], '', '&', PHP_QUERY_RFC3986));
             curl_setopt_array($ch, [
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_HTTPHEADER     => ['X-Health-Token: ' . $site['token'], 'Accept: application/json'],

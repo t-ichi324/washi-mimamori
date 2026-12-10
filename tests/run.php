@@ -63,7 +63,7 @@ $serve('beta', 'tok-b');
 $serve('quiet', 'tok-q');
 $r = $monitor->run(null, false, $t('07:30'));
 $check('fetch: all ok',                    array_column($r, 'status') === ['ok', 'ok', 'ok']);
-$check('fetch: hours since midnight',      file_get_contents("$tmp/fake/alpha.hours") === '8');
+$check('fetch: first time 24h (since)',    file_get_contents("$tmp/fake/alpha.since") === '2026-12-09 07:30:00' && file_get_contents("$tmp/fake/alpha.hours") === '24');
 $check('fetch: trailing / in url ok',      $r['beta']['status'] === 'ok');
 $check('screen: no mail, no cron mark',    $mailCount() === 0 && $store->meta('last_cron') === null);
 
@@ -73,11 +73,11 @@ $serve('alpha', 'tok-a', [], ['raw' => '<html>login</html>']);
 $check('fetch: not JSON → down',           $monitor->run(['alpha'], false, $t('07:32'))['alpha']['message'] === 'JSON ではない応答です');
 $serve('alpha', 'tok-a', ['v' => 2]);
 $check('fetch: other version → down',      str_contains($monitor->run(['alpha'], false, $t('07:33'))['alpha']['message'], 'v=2'));
-$check('fetch: no server → down',          Fetcher::fetchAll(['x' => ['url' => 'http://127.0.0.1:1', 'token' => 't']], 1, 2)['x']['ok'] === false);
+$check('fetch: no server → down',          Fetcher::fetchAll(['x' => ['url' => 'http://127.0.0.1:1', 'token' => 't']], [], 2)['x']['ok'] === false);
 $serve('alpha', 'tok-a');
 
 // ── エラー: 1 種類 1 日 1 通 ──
-$err = $group('error', '送信失敗 <email> #', 2, '2026-12-10 09:10:00', 'e1');
+$err = $group('error', '送信失敗 <email> #', 2, '2026-12-10 07:35:00', 'e1');
 $serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 2, 'warning' => 0, 'unparsed' => 0, 'top' => [$err]]]);
 $monitor->run(null, true, $t('07:40'));
 $m = $lastMail();
@@ -85,40 +85,48 @@ $check('error: mailed',                    $mailCount() === 1 && $m['subject'] =
 $check('error: NEW + line + link',         str_contains($m['body'], '[NEW] 送信失敗 <email> # ×2') && str_contains($m['body'], 'https://mimamori.example.jp/?site=alpha'));
 $check('error: cron marked',               $store->meta('last_cron') === '2026-12-10 07:40:00');
 $monitor->run(null, true, $t('08:40'));
+$check('since: from last cron',            file_get_contents("$tmp/fake/alpha.since") === '2026-12-10 07:40:00');
+$check('since: old group not counted',     $store->issues('alpha', '2026-12-10')[0]['count'] === 2);
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['top' => [$group('error', '送信失敗 <email> #', 1, '2026-12-10 08:50:00', 'e1')]]]);
+$monitor->run(null, true, $t('09:00'));
 $check('error: same kind not again',       $mentions('送信失敗') === 1);
+$check('error: count added up',            $store->issues('alpha', '2026-12-10')[0]['count'] === 3);
 $err2 = $group('error', 'PDOException: locked', 1, '2026-12-10 09:20:00', 'e2');
-$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 3, 'warning' => 0, 'unparsed' => 0, 'top' => [$err, $err2]]]);
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['top' => [$group('error', '送信失敗 <email> #', 1, '2026-12-10 09:30:00', 'e1'), $err2]]]);
 $before = $mailCount();
 $monitor->run(null, true, $t('09:40'));
 $body = $lastMail()['body'];
 $check('error: new kind mailed (only it)', $mailCount() === $before + 1 && str_contains($body, 'PDOException: locked') && !str_contains($body, '送信失敗'));
-$check('error: yesterday group ignored',   (function () use ($serve, $group, $monitor, $store, $t) {
-    $serve('quiet', 'tok-q', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '昨日の', 1, '2026-12-09 23:50:00')]]]);
-    $monitor->run(['quiet'], false, $t('00:30'));
-    return $store->issues('quiet', '2026-12-10') === [];
-})());
+$check('error: header shows window',       str_contains($body, 'エラー（12-10 09:00 以降 2 件）'));
+$serve('quiet', 'tok-q', ['status' => 'error', 'log' => ['top' => [$group('error', '画面で見た', 1, '2026-12-10 09:50:00', 'q1')]]]);
+$r = $monitor->run(['quiet'], false, $t('09:55'))['quiet'];
+$check('screen: sees, NEW, not recorded',  $r['errors'] === 1 && $r['new'] === 1 && count($r['findings']) === 1 && $store->issues('quiet', '2026-12-10') === []);
+$serve('quiet', 'tok-q');
 
-// ── 日次の報告 ──
-$check('daily: sent once after 8:00',      count(array_filter($store->mails(100), fn($x) => str_contains($x['subject'], '日次'))) === 1);
-$daily = array_values(array_filter($store->mails(100), fn($x) => str_contains($x['subject'], '日次')))[0];
+// ── 日次の報告（8 時以降の最初の cron = 08:40） ──
+$dailies = fn() => array_values(array_filter($store->mails(100), fn($x) => str_contains($x['subject'], '日次')));
+$check('daily: sent once after 8:00',      count($dailies()) === 1);
+$daily = $dailies()[0];
 $check('daily: lists every site',          str_contains($daily['body'], 'アルファ') && str_contains($daily['body'], 'ベータ') && str_contains($daily['body'], '通知なし'));
 $check('daily: subject counts problems',   str_contains($daily['subject'], '要確認 1'));
+$check('daily: period + totals',           str_starts_with($daily['body'], '期間: 2026-12-09 08:40 〜 2026-12-10 08:40') && str_contains($daily['body'], 'エラー 2 / 警告 0 / NEW 1'));
 
 // ── 警告が多い: 1 日 1 通 ──
 $warn = $group('warning', 'HTTP 403: Forbidden', 4, '2026-12-10 10:00:00', 'w1');
-$serve('beta', 'tok-b', ['status' => 'ok', 'log' => ['error' => 0, 'warning' => 4, 'unparsed' => 0, 'top' => [$warn]]]);
+$serve('beta', 'tok-b', ['status' => 'ok', 'log' => ['top' => [$warn]]]);
 $before = $mailCount();
 $monitor->run(['beta'], true, $t('10:40'));
-$check('warn: over limit → mail',          $mailCount() === $before + 1 && str_contains($lastMail()['body'], '警告が多くなっています（当日 4 件、上限 3 件）'));
+$check('warn: over limit → mail',          $mailCount() === $before + 1 && str_contains($lastMail()['body'], '警告が多くなっています（今日の定期確認で計 4 件、上限 3 件）'));
 $check('warn: subject',                    $lastMail()['subject'] === '[mimamori] 警告多数: ベータ');
 $check('warn: lists top warnings',         str_contains($lastMail()['body'], 'HTTP 403: Forbidden ×4'));
 $monitor->run(['beta'], true, $t('11:40'));
 $check('warn: once a day',                 $mailCount() === $before + 1);
-$serve('beta', 'tok-b', ['status' => 'ok', 'log' => ['error' => 0, 'warning' => 2, 'unparsed' => 0, 'top' => [$group('warning', 'HTTP 404', 2, '2026-12-10 10:00:00')]]]);
+$serve('beta', 'tok-b', ['status' => 'ok', 'log' => ['top' => [$group('warning', 'HTTP 404', 2, '2026-12-10 12:00:00')]]]);
 $serve('alpha', 'tok-a');
 $before = $mailCount();
 $monitor->run(null, true, $t('12:40'));
 $check('warn: under limit → stock only',   $mailCount() === $before && count($store->issues('beta', '2026-12-10')) === 2);
+$check('warn: summed over cron runs',      $store->totals('beta', '2026-12-09 23:59:59')['warnings'] === 6);
 
 // ── 応答なし → 復旧 ──
 unlink("$tmp/fake/alpha.json");
@@ -134,9 +142,10 @@ $check('down: screen does not count',      $store->state('alpha')['fail_count'] 
 $serve('alpha', 'tok-a');
 $monitor->run(['alpha'], true, $t('16:40'));
 $check('down: recovered mail',             $mailCount() === $before + 2 && str_contains($lastMail()['body'], '復旧しました') && $lastMail()['subject'] === '[mimamori] 復旧: アルファ');
+$check('down: since from last answer',     file_get_contents("$tmp/fake/alpha.since") === '2026-12-10 12:40:00');
 
 // ── 通知しないサイト・DB・アプリの確認 ──
-$serve('quiet', 'tok-q', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', 'quiet err', 1, '2026-12-10 17:00:00')]]]);
+$serve('quiet', 'tok-q', ['status' => 'error', 'log' => ['top' => [$group('error', 'quiet err', 1, '2026-12-10 17:00:00')]]]);
 $before = $mailCount();
 $monitor->run(['quiet'], true, $t('17:40'));
 $check('notify false: recorded, no mail',  $mailCount() === $before && count($store->issues('quiet', '2026-12-10')) === 1);
@@ -148,26 +157,65 @@ $check('extra: db / check / unparsed / maintenance', !array_diff(['db', 'check:b
 $check('extra: db error mailed',           str_contains($lastMail()['body'], 'DB に接続できません: unable to open'));
 
 // ── 次の日: NEW と件数 ──
-$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '送信失敗 <email> #', 1, '2026-12-11 09:00:00', 'e1')]]]);
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['top' => [$group('error', '送信失敗 <email> #', 1, '2026-12-11 09:00:00', 'e1')]]]);
 $monitor->run(['alpha'], true, strtotime('2026-12-11 09:40'));
 $check('next day: mailed again, not NEW',  str_contains($lastMail()['body'], '送信失敗') && !str_contains($lastMail()['body'], '[NEW] 送信失敗'));
-$check('next day: past issues kept',       count($store->pastIssues('alpha', '2026-12-11', 7)) > 0);
+$check('next day: recent issues kept',     in_array('2026-12-10', array_column($store->recentIssues('alpha', '2026-12-11', 7), 'day'), true));
+$check('next day: daily since last one',   str_starts_with($dailies()[0]['body'], '期間: 2026-12-10 08:40 〜 2026-12-11 09:40'));
 $check('footer: default signature + url',  str_ends_with($lastMail()['body'], "\n\n--\nwashi-mimamori\nhttps://mimamori.example.jp/"));
+
+// ── 1 日 1 回の cron（別の記録で）: 実行時刻より後の分も次の日に拾う ──
+mkdir("$tmp/storage3");
+file_put_contents("$tmp/config3.php", '<?php return ' . var_export([
+    'sites' => ['gamma' => ['name' => 'ガンマ', 'url' => "$base/gamma", 'token' => 'tok-g']],
+    'mail_to' => ['you@example.jp'], 'mail_driver' => 'log', 'down_after' => 1, 'daily_report_hour' => 8, 'storage' => "$tmp/storage3", 'timeout' => 3,
+], true) . ';');
+$c3 = Config::load("$tmp/config3.php");
+$store3 = new Store("$tmp/storage3/mimamori.db");
+$daily3 = new Monitor($c3, $store3, new Mailer($c3, $store3));
+$mail3 = fn() => array_values(array_filter($store3->mails(100), fn($x) => !str_contains($x['subject'], '日次')))[0] ?? null;
+$d = fn(int $n, string $hm) => strtotime(sprintf('2026-12-%02d %s', 19 + $n, $hm));
+$serve('gamma', 'tok-g', ['status' => 'error', 'log' => ['top' => [$group('error', '朝のエラー', 1, '2026-12-20 09:00:00', 'g1')]]]);
+$daily3->run(null, true, $d(1, '10:00'));
+$check('daily cron: day 1 mailed',         str_contains($mail3()['body'], '朝のエラー'));
+$serve('gamma', 'tok-g', ['status' => 'error', 'log' => ['top' => [
+    $group('error', '午後のエラー', 1, '2026-12-20 15:00:00', 'g2'),
+    $group('error', '朝のエラー', 1, '2026-12-20 16:00:00', 'g1'),
+    $group('error', '前回までの分', 5, '2026-12-20 08:00:00', 'g0'),
+]]], ['ignore_since' => true]);
+$daily3->run(null, true, $d(2, '10:00'));
+$body = $mail3()['body'];
+$check('daily cron: since = last run',     file_get_contents("$tmp/fake/gamma.since") === '2026-12-20 10:00:00');
+$check('daily cron: after-run error mailed', str_contains($body, '午後のエラー') && !str_contains($body, '朝のエラー'));
+$check('daily cron: old Washi overlap cut', !str_contains($body, '前回までの分') && !in_array('g0', array_column($store3->issues('gamma', '2026-12-20'), 'fp'), true));
+$check('daily cron: count added to its day', array_column($store3->issues('gamma', '2026-12-20'), 'count', 'fp')['g1'] === 2);
+$check('daily cron: report covers 24h',    str_starts_with(array_values(array_filter($store3->mails(100), fn($x) => str_contains($x['subject'], '日次')))[0]['body'], '期間: 2026-12-20 10:00 〜 2026-12-21 10:00'));
+unlink("$tmp/fake/gamma.json");
+$daily3->run(null, true, $d(3, '10:00'));
+$check('daily cron: down_after 1 → mail',  str_contains($mail3()['body'], '応答なし（1 回続けて）'));
+
+// ── 古い記録ファイルに列を足す ──
+$old = new PDO("sqlite:$tmp/storage3/old.db");
+$old->exec('CREATE TABLE checks (id INTEGER PRIMARY KEY, site TEXT NOT NULL, checked_at TEXT NOT NULL, status TEXT NOT NULL, errors INTEGER NOT NULL DEFAULT 0, warnings INTEGER NOT NULL DEFAULT 0, http_code INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT \'\', payload TEXT)');
+$old = null;
+new Store("$tmp/storage3/old.db");
+$cols = array_column((new PDO("sqlite:$tmp/storage3/old.db"))->query('PRAGMA table_info(checks)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+$check('store: old db migrated',           in_array('source', $cols, true) && in_array('upto', $cols, true));
 
 // ── 件名の頭・署名を変える（別の記録で） ──
 mkdir("$tmp/storage2");
 $store2 = new Store("$tmp/storage2/mimamori.db");
-$custom = function (array $over) use ($config, $store2, $t): array {
+$custom = function (array $over, string $hm) use ($config, $store2, $t): array {
     $c = $over + $config;
-    (new Monitor($c, $store2, new Mailer($c, $store2)))->run(['alpha'], true, $t('07:00'));
+    (new Monitor($c, $store2, new Mailer($c, $store2)))->run(['alpha'], true, $t($hm));
     return $store2->mails(1)[0];
 };
-$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '署名の確認', 1, '2026-12-10 06:50:00', 'c1')]]]);
-$m = $custom(['mail_subject_prefix' => '[Washi監視]', 'mail_signature' => "Washi 運用\n担当: 情報システム"]);
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['top' => [$group('error', '署名の確認', 1, '2026-12-10 06:50:00', 'c1')]]]);
+$m = $custom(['mail_subject_prefix' => '[Washi監視]', 'mail_signature' => "Washi 運用\n担当: 情報システム"], '07:00');
 $check('custom: subject prefix',           $m['subject'] === '[Washi監視] エラー: アルファ');
 $check('custom: signature lines + url',    str_ends_with($m['body'], "\n\n--\nWashi 運用\n担当: 情報システム\nhttps://mimamori.example.jp/"));
-$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '署名なし', 1, '2026-12-10 06:55:00', 'c2')]]]);
-$m = $custom(['mail_subject_prefix' => '', 'mail_signature' => '', 'site_url' => '']);
+$serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['top' => [$group('error', '署名なし', 1, '2026-12-10 07:05:00', 'c2')]]]);
+$m = $custom(['mail_subject_prefix' => '', 'mail_signature' => '', 'site_url' => ''], '07:10');
 $check('custom: empty → no prefix/footer', $m['subject'] === 'エラー: アルファ' && !str_contains($m['body'], "\n--\n"));
 
 // ── 実際の送信（sendmail の代わりにファイルへ。washi/mail と同じヘッダー） ──
@@ -224,11 +272,11 @@ file_put_contents("$tmp/config.php", str_replace("'192.0.2.0/24'", "'127.0.0.1'"
 $check('web: list 200',                    $code === 200 && str_contains($html, 'アルファ') && str_contains($html, '最近の通知'));
 $check('web: tokens not shown',            !str_contains($html, 'tok-a') && !str_contains($html, 'tok-b'));
 [$code, $html] = $get('/?site=alpha');
-$check('web: site detail',                 $code === 200 && str_contains($html, '当日の記録') && str_contains($html, '確認の履歴'));
+$check('web: site detail',                 $code === 200 && str_contains($html, '今回の取得') && str_contains($html, '直近 7 日の記録') && str_contains($html, '確認の履歴'));
 $check('web: unknown site 404',            $get('/?site=nope')[0] === 404);
 $check('web: no auth 401',                 $get('/', null)[0] === 401);
 $check('web: html escaped',                (function () use ($serve, $group, $get) {
-    $serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '<script>x</script>', 1, date('Y-m-d H:i:s'))]]]);
+    $serve('alpha', 'tok-a', ['status' => 'error', 'log' => ['error' => 1, 'warning' => 0, 'unparsed' => 0, 'top' => [$group('error', '<script>x</script>', 1, '2099-12-31 00:00:00')]]]);
     $html = $get('/?site=alpha')[1];
     return str_contains($html, '&lt;script&gt;') && !str_contains($html, '<script>x');
 })());
