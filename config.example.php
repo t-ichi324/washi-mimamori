@@ -35,7 +35,7 @@ return [
     'mail_subject_prefix' => '[mimamori]',      // 件名の頭（例: [mimamori] エラー: ショップ）。'' で付けない
     'mail_signature' => 'washi-mimamori',       // 本文の末尾の署名（-- の下。site_url はその下に付く）。'' で付けない
     'mail_driver' => 'mail',                    // mail: 送る / log: 送らずに storage/mail.log に書く（設置直後の確認用）
-    'warn_limit' => 50,                         // その日の定期確認で取れた警告の合計がこの件数以上でメール（1 日 1 通）。0 で送らない
+    'warn_limit' => 50,                         // その日に取れた警告の合計がこの件数以上でメール（1 日 1 通）。0 で送らない
     'down_after' => 2,                          // 応答なしがこの回数続いたらメール（復旧したら 1 通）。cron が 1 日 1 回なら 1 に
     'daily_report_hour' => 8,                   // この時刻以降の最初の定期確認で、前回の報告からの全サイトのまとめを送る（異常なしでも）。null で送らない
     'site_url' => 'https://mimamori.example.jp/', // メールに載せる、この画面の URL
@@ -45,7 +45,6 @@ return [
     'heartbeat_url' => '',
 
     // ── その他 ───────────────────────────────────────────────────
-    'screen_hours' => 24,        // 画面に出す件数の期間（直近 N 時間。1〜168）。通知と記録には関係しない
     'timeout'   => 10,           // 1 サイトの取得を待つ秒数
     'keep_days' => 90,           // 記録を残す日数
     'timezone'  => 'Asia/Tokyo',

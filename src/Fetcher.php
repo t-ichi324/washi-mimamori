@@ -6,7 +6,7 @@ namespace Mimamori;
 /**
  * 各サイトの /_health を同時に取りに行く（curl_multi。サイトが増えても待ち時間はほぼ 1 サイト分）。
  * トークンはヘッダ X-Health-Token で送る（URL に載せない）。リダイレクトは追わない（ログイン画面などへの転送は設定ミス）。
- * 期間は ?since=（その時刻より後）。since を知らない古い Washi のために、同じ期間を覆う ?hours= も付ける（多めに返るので受け側で絞る）。
+ * 期間は ?since=（その時刻より後）。
  * https のサイトは、ついでに SSL 証明書の期限（cert_expires。UNIX 時刻）も取る。
  */
 final class Fetcher
@@ -25,8 +25,7 @@ final class Fetcher
         $handles = [];
         foreach ($sites as $key => $site) {
             $from = $since[$key] ?? date('Y-m-d H:i:s', $now - 86400);
-            $hours = max(1, min(168, (int)ceil(($now - (int)strtotime($from)) / 3600)));
-            $ch = curl_init($site['url'] . '/_health?' . http_build_query(['since' => $from, 'hours' => $hours], '', '&', PHP_QUERY_RFC3986));
+            $ch = curl_init($site['url'] . '/_health?' . http_build_query(['since' => $from], '', '&', PHP_QUERY_RFC3986));
             curl_setopt_array($ch, [
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_HTTPHEADER     => ['X-Health-Token: ' . $site['token'], 'Accept: application/json'],

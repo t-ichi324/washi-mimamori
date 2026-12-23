@@ -8,7 +8,6 @@ namespace Mimamori;
  *
  * - ファイルが無ければ、画面を最初に開いた人が設定する（初回の設定画面）。置いてから自分で開くまでの間を守りたいなら、
  *   手元で `php bin/setup.php` を実行して storage/access.json を作り、プログラムと一緒にアップロードする
- * - 以前の版で config.php に user / password_hash / allow_ips を書いていたら、最初に読んだときにここへ移す
  * - パスワードを忘れた・IP が変わって入れないときは、サーバーの storage/access.json を消すと初回の設定画面に戻る
  * - secret はフォームの確認用（CSRF）。ファイルを作るときに決める
  */
@@ -26,13 +25,7 @@ final class Access
     public static function load(array $config): ?array
     {
         $path = self::path($config);
-        if (!is_file($path)) {
-            // 以前の版（config.php に書いていた）から移す
-            if (($config['user'] ?? '') !== '' && ($config['password_hash'] ?? '') !== '') {
-                return self::save($config, (string)$config['user'], (string)$config['password_hash'], (array)($config['allow_ips'] ?? []));
-            }
-            return null;
-        }
+        if (!is_file($path)) return null;
         $data = json_decode((string)file_get_contents($path), true);
         if (!is_array($data) || !is_string($data['user'] ?? null) || !is_string($data['password_hash'] ?? null)) {
             throw new \RuntimeException(self::FILE . ' が読めません。サーバーの storage/' . self::FILE . ' を消すと、初回の設定からやり直せます。');

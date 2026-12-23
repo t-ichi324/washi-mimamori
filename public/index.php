@@ -1,6 +1,6 @@
 <?php
 /**
- * 画面。開いた時点で各サイトの /_health を「直近 screen_hours 時間（既定 24）」で取りに行って表示する（種類ごとの記録は cron だけが残す）。
+ * 画面。開いた時点で各サイトの /_health を前回の確認の続きから取って記録し（cron と同じ）、件数は直近 24 時間の記録の合計を見せる。メールは cron だけ。
  *   /              一覧
  *   /?site=キー    サイトの詳細（直近 N 時間・直近 7 日の記録・確認の履歴）
  *   /?page=mails     通知の履歴
@@ -116,10 +116,10 @@ if ($key !== null) {
         $fail(404, 'そのサイトは登録されていません。');
         return;
     }
-    $result = $monitor->run([$key], false, $now)[$key];
-    echo View::site($site, $result, $store->recentIssues($key, date('Y-m-d', $now), 7), $store->checks($key, 48), $config['screen_hours']);
+    $result = $monitor->summarize([$key], $now)[$key];
+    echo View::site($site, $result, $store->recentIssues($key, date('Y-m-d', $now), 7), $store->checks($key, 48));
     return;
 }
 
-echo View::index($monitor->run(null, false, $now), $store->meta('last_cron'), $store->mails(5), $now, $config,
+echo View::index($monitor->summarize(null, $now), $store->meta('last_cron'), $store->mails(5), $now, $config,
     $store->daily(date('Y-m-d', $now - 6 * 86400)), $store->meta('heartbeat'));

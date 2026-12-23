@@ -6,8 +6,8 @@ namespace Mimamori;
 /**
  * 記録の保存先（SQLite 1 ファイル。表は初回に自動で作る）。
  *
- *   checks  定期確認 1 回 1 行（状態・件数・取得した JSON）。source: cron（以前の版は画面の分 screen も残していた）、upto: サイト側の checked_at（次の since）
- *   issues  エラー・警告の種類（fp）ごと、日ごとの記録（最終発生の日に入れる）。cron の分だけ。通知したら notified_at
+ *   checks  確認 1 回 1 行（状態・件数・取得した JSON）。upto: サイト側の checked_at（次の since）
+ *   issues  エラー・警告の種類（fp）ごと、日ごとの記録（最終発生の日に入れる）。通知したら notified_at
  *   seen    その種類を初めて見た日（NEW の判定）。消さない
  *   state   サイトごとの通知の状態（応答なしの連続回数・警告上限の通知日）
  *   mails   送ったメール（送れなかったものも残す）
@@ -25,7 +25,7 @@ final class Store
         $this->pdo->exec('PRAGMA busy_timeout = 5000');
         $this->pdo->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS checks (id INTEGER PRIMARY KEY, site TEXT NOT NULL, checked_at TEXT NOT NULL, status TEXT NOT NULL,
-                errors INTEGER NOT NULL DEFAULT 0, warnings INTEGER NOT NULL DEFAULT 0, http_code INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', payload TEXT);
+                errors INTEGER NOT NULL DEFAULT 0, warnings INTEGER NOT NULL DEFAULT 0, http_code INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', payload TEXT, upto TEXT);
             CREATE INDEX IF NOT EXISTS checks_site ON checks (site, checked_at);
             CREATE TABLE IF NOT EXISTS issues (site TEXT NOT NULL, day TEXT NOT NULL, fp TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL,
                 count INTEGER NOT NULL, first TEXT NOT NULL, last TEXT NOT NULL, notified_at TEXT, PRIMARY KEY (site, day, fp));
@@ -34,22 +34,18 @@ final class Store
             CREATE TABLE IF NOT EXISTS mails (id INTEGER PRIMARY KEY, sent_at TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, ok INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
             SQL);
-        // 後から足した列（古い記録ファイルにも足す）
-        $cols = array_column($this->all('PRAGMA table_info(checks)'), 'name');
-        if (!in_array('source', $cols, true)) $this->pdo->exec("ALTER TABLE checks ADD COLUMN source TEXT NOT NULL DEFAULT 'cron'");
-        if (!in_array('upto', $cols, true)) $this->pdo->exec('ALTER TABLE checks ADD COLUMN upto TEXT');
     }
 
-    public function addCheck(string $site, string $at, string $source, string $status, int $errors, int $warnings, int $httpCode, string $message, ?string $payload, ?string $upto): void
+    public function addCheck(string $site, string $at, string $status, int $errors, int $warnings, int $httpCode, string $message, ?string $payload, ?string $upto): void
     {
-        $this->run('INSERT INTO checks (site, checked_at, source, status, errors, warnings, http_code, message, payload, upto) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-            [$site, $at, $source, $status, $errors, $warnings, $httpCode, $message, $payload, $upto]);
+        $this->run('INSERT INTO checks (site, checked_at, status, errors, warnings, http_code, message, payload, upto) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [$site, $at, $status, $errors, $warnings, $httpCode, $message, $payload, $upto]);
     }
 
     /** 最後に応答が取れた定期確認の、サイト側の時刻（次はここより後を取る）。まだ無ければ null */
     public function lastUpto(string $site): ?string
     {
-        $v = $this->value("SELECT upto FROM checks WHERE site = ? AND source = 'cron' AND status <> 'down' AND upto IS NOT NULL ORDER BY id DESC LIMIT 1", [$site]);
+        $v = $this->value("SELECT upto FROM checks WHERE site = ? AND status <> 'down' AND upto IS NOT NULL ORDER BY id DESC LIMIT 1", [$site]);
         return $v === null ? null : (string)$v;
     }
 
@@ -59,7 +55,7 @@ final class Store
      */
     public function totals(string $site, string $after): array
     {
-        $row = $this->all("SELECT COALESCE(SUM(errors), 0) errors, COALESCE(SUM(warnings), 0) warnings FROM checks WHERE site = ? AND source = 'cron' AND status <> 'down' AND checked_at > ?",
+        $row = $this->all("SELECT COALESCE(SUM(errors), 0) errors, COALESCE(SUM(warnings), 0) warnings FROM checks WHERE site = ? AND status <> 'down' AND checked_at > ?",
             [$site, $after])[0];
         return ['errors' => (int)$row['errors'], 'warnings' => (int)$row['warnings']];
     }
@@ -71,20 +67,14 @@ final class Store
             [$site, $after]);
     }
 
-    /** その種類をこのサイトで見たことがあるか（画面の NEW 表示用。記録はしない） */
-    public function isSeen(string $site, string $fp): bool
-    {
-        return $this->value('SELECT 1 FROM seen WHERE site = ? AND fp = ?', [$site, $fp]) !== null;
-    }
-
-    /** 定期確認の履歴（新しい順）。以前は画面で開いた分も残していたので、それは除く */
+    /** 確認の履歴（新しい順） */
     public function checks(string $site, int $limit): array
     {
-        return $this->all("SELECT * FROM checks WHERE site = ? AND source = 'cron' ORDER BY id DESC LIMIT " . $limit, [$site]);
+        return $this->all('SELECT * FROM checks WHERE site = ? ORDER BY id DESC LIMIT ' . $limit, [$site]);
     }
 
     /**
-     * 日ごとのまとめ（$fromDay 以降、定期確認の分）。一覧の「7 日」の表示用
+     * 日ごとのまとめ（$fromDay 以降）。一覧の「7 日」の表示用
      * @return array<string, array<string, array{errors: int, warnings: int, down: int, checks: int}>> サイト => 日 => まとめ
      */
     public function daily(string $fromDay): array
@@ -93,7 +83,7 @@ final class Store
         foreach ($this->all(<<<'SQL'
             SELECT site, substr(checked_at, 1, 10) day, SUM(errors) errors, SUM(warnings) warnings, SUM(status = 'down') down,
                 SUM(status = 'error') bad, SUM(status = 'warn') warn, COUNT(*) checks
-            FROM checks WHERE source = 'cron' AND checked_at >= ? GROUP BY site, day
+            FROM checks WHERE checked_at >= ? GROUP BY site, day
             SQL, [$fromDay]) as $r) {
             $out[$r['site']][$r['day']] = array_map('intval', array_diff_key($r, ['site' => 1, 'day' => 1]));
         }
@@ -134,14 +124,15 @@ final class Store
             SQL, [$site, $day, $from]);
     }
 
-    /** まだ知らせていないエラー（$fromDay 以降の日の分） */
-    public function unnotifiedErrors(string $site, string $fromDay): array
+    /** まだ知らせていない種類（$fromDay 以降の日の分） */
+    public function unnotified(string $site, string $fromDay, string $level): array
     {
         return $this->all(<<<'SQL'
             SELECT i.*, (s.first_day = i.day) AS is_new FROM issues i LEFT JOIN seen s ON s.site = i.site AND s.fp = i.fp
-            WHERE i.site = ? AND i.day >= ? AND i.level = 'error' AND i.notified_at IS NULL ORDER BY i.count DESC
-            SQL, [$site, $fromDay]);
+            WHERE i.site = ? AND i.day >= ? AND i.level = ? AND i.notified_at IS NULL ORDER BY i.count DESC
+            SQL, [$site, $fromDay, $level]);
     }
+
 
     /** @param list<array{day: string, fp: string}> $issues */
     public function markNotified(string $site, array $issues, string $at): void

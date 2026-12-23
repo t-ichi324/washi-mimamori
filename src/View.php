@@ -115,7 +115,7 @@ final class View
      */
     public static function index(array $results, ?string $lastCron, array $mails, int $now, array $config = [], array $daily = [], ?string $heartbeat = null): string
     {
-        $hours = (int)($config['screen_hours'] ?? 24);
+        $hours = Monitor::SCREEN_HOURS;
         $sites = $config['sites'] ?? [];
         $warnDays = (int)($config['cert_warn_days'] ?? 14);
         // 応答なし → エラー → 注意 → 正常（同じなら config の順）
@@ -169,7 +169,7 @@ final class View
                 . '<div class="site-meta"><span class="' . ($r['ms'] >= 3000 ? 'is-slow' : '') . '">' . number_format($r['ms']) . ' ms</span>' . self::outLink($url) . '</div>'
                 . '</li>';
         }
-        $body .= '</ul><p class="note">件数は各サイトのログから、直近 ' . $hours . ' 時間の分を数えたものです。7 日間のマスは定期確認の結果で、マウスを載せると件数が出ます。</p>';
+        $body .= '</ul><p class="note">件数は直近 ' . $hours . ' 時間の記録の合計です（開くたびに、前回の確認の続きを各サイトから取っています）。7 日間のマスは定期確認の結果で、マウスを載せると件数が出ます。</p>';
 
         // 定期確認と最近の通知
         $body .= '<div class="cols"><section class="card"><h2>定期確認</h2>'
@@ -184,9 +184,10 @@ final class View
 
     // ── サイトの詳細 ────────────────────────────────────
 
-    /** 直近 N 時間（開いた時点で取得）+ 直近 7 日の記録（定期確認の分）+ 定期確認の履歴 */
-    public static function site(array $site, array $r, array $recent, array $checks, int $hours = 24): string
+    /** 今の状態（開いた時点で取得）+ 直近 7 日の記録 + 確認の履歴 */
+    public static function site(array $site, array $r, array $recent, array $checks): string
     {
+        $hours = Monitor::SCREEN_HOURS;
         $body = '<p class="back"><a href="./">← サイト一覧</a></p>'
             . '<div class="head"><div><h1>' . h($site['name']) . ' ' . self::badge($r['status']) . '</h1>'
             . '<p class="sub">' . h($site['key']) . ' ・ ' . date('n/j H:i', (int)strtotime($r['checked_at'])) . ' 時点</p></div>'
@@ -211,10 +212,7 @@ final class View
         }
         $body .= '<section class="card">' . self::facts($facts) . '</section>';
 
-        $body .= '<section><h2>直近 ' . $hours . ' 時間に起きたこと</h2>'
-            . '<p class="muted">この画面を開いたときにサイトから取った内容です。通知は次の定期確認で行います。</p>'
-            . self::issueTable($r['findings'], false, $site['ignore']) . '</section>';
-        $body .= '<section><h2>直近 7 日の記録</h2><p class="muted">定期確認で記録した分です。日付は最後に起きた日です。</p>'
+        $body .= '<section><h2>直近 7 日の記録</h2><p class="muted">日付は最後に起きた日です。メールは定期確認のときに送ります。</p>'
             . self::issueTable($recent, true, $site['ignore']) . '</section>';
 
         $key = var_export($site['key'], true);
@@ -223,7 +221,7 @@ final class View
             . 'config.php のこのサイトに次のように書いてください。一覧・件数・通知のどれからも外れます。</p>'
             . '<pre>' . h("'sites' => [\n    $key => [\n        …\n        'ignore' => ['識別コード', '識別コード'],\n    ],\n],") . '</pre></details>';
 
-        $body .= '<section><h2>定期確認の履歴</h2>';
+        $body .= '<section><h2>確認の履歴</h2>';
         if (!$checks) {
             $body .= '<p class="muted">まだありません。</p>';
         } else {
@@ -328,13 +326,12 @@ final class View
                 : '<span class="is-error">知らせられませんでした（' . h($heartbeat) . '）</span>'));
         $body .= '<section class="card" id="cron"><h2>定期確認（cron）</h2>' . self::facts([
             ['最後に動いた', $state],
-            ['取る範囲', '前回の定期確認から今まで（重なりも取りこぼしもありません）'],
+            ['取る範囲', '前回の確認（画面を開いたときを含む）から今まで（重なりも取りこぼしもありません）'],
             ['外部の死活監視', $hb],
         ]) . self::cronHelp($stale) . '</section>';
 
         // その他
         $body .= '<section class="card"><h2>そのほか</h2>' . self::facts([
-            ['一覧の件数の期間', '直近 ' . (int)$c['screen_hours'] . ' 時間（screen_hours）'],
             ['1 サイトを待つ時間', (int)$c['timeout'] . ' 秒（timeout）'],
             ['記録を残す期間', (int)$c['keep_days'] . ' 日（keep_days）'],
             ['ログインと IP', 'ユーザー名 ' . h($access['user']) . ' ・ 開ける IP ' . ($access['allow_ips'] ? h(implode('、', $access['allow_ips'])) : '<span class="is-warn">制限なし</span>')

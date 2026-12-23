@@ -2,9 +2,9 @@
 /**
  * テスト用の偽 /_health（php -S のルータ）。/<site>/_health に、$FAKE_DIR/<site>.json の中身を返す。
  * ファイルの "token" とヘッダ X-Health-Token が合わなければ 404。"http" があればそのステータス、"raw" があればその本文を返す。
- * ファイルが無ければ 500。受け取った since・hours を $FAKE_DIR/<site>.since・.hours に書く。
+ * ファイルが無ければ 500。受け取った since を $FAKE_DIR/<site>.since に書く。
  * Washi と同じく、上位一覧は最終発生が since より後のものだけにし、error・warning の件数はそこから数え直す。
- * "ignore_since": true なら絞らない（since を知らない古い Washi のまね）。/ping は呼ばれた回数を $FAKE_DIR/ping に書く。
+ * "ignore_since": true なら絞らず、件数も書いたまま返す。/ping は呼ばれた回数を $FAKE_DIR/ping に書く。
  */
 $dir = getenv('FAKE_DIR');
 if (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) === '/ping') { file_put_contents("$dir/ping", (string)((int)@file_get_contents("$dir/ping") + 1)); echo 'OK'; return; }   // 外部の死活監視のまね
@@ -13,7 +13,6 @@ $file = "$dir/{$m[1]}.json";
 if (!is_file($file)) { http_response_code(500); return; }
 $spec = json_decode(file_get_contents($file), true);
 file_put_contents("$dir/{$m[1]}.since", $_GET['since'] ?? '');
-file_put_contents("$dir/{$m[1]}.hours", $_GET['hours'] ?? '');
 if (($_SERVER['HTTP_X_HEALTH_TOKEN'] ?? '') !== $spec['token']) { http_response_code(404); echo 'Not Found'; return; }
 http_response_code($spec['http'] ?? 200);
 header('Content-Type: application/json');

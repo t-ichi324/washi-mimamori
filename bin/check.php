@@ -20,7 +20,7 @@ try {
     exit(1);
 }
 
-$lock = fopen($config['storage'] . '/check.lock', 'c');
+$lock = fopen($config['storage'] . '/cron.lock', 'c');   // check.lock は Monitor が取得・記録の間だけ使う（画面と共用）
 if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
     fwrite(STDERR, "前回の確認がまだ動いています。\n");
     exit(0);
