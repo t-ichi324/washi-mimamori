@@ -242,3 +242,8 @@ details.help p { margin: 6px 0; }
   .facts dd { margin-bottom: 10px; }
   th, td { padding: 8px 10px; }
 }
+
+/* ログ */
+.search { display: flex; gap: 8px; margin: 0 0 10px; }
+.search input[type=search] { flex: 1; max-width: 360px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+pre.log { white-space: pre; font-size: 12px; }   /* 折り返さず、枠の中で横に動かす（pre の overflow-x: auto） */

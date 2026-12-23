@@ -3,6 +3,7 @@
  * 画面。開いた時点で各サイトの /_health を前回の確認の続きから取って記録し（cron と同じ）、件数は直近 24 時間の記録の合計を見せる。メールは cron だけ。
  *   /              一覧
  *   /?site=キー    サイトの詳細（直近 N 時間・直近 7 日の記録・確認の履歴）
+ *   /?page=logs&site=キー[&file=名前[&before=バイト][&q=文字]]  サイトのログ（/_health/logs をその場で取る。保存しない）
  *   /?page=mails     通知の履歴
  *   /?page=settings  設定（config.php の内容を見るだけ）
  *   /?page=access    ログインと IP（ユーザー名・パスワード・開ける IP。storage/access.json に書く）
@@ -11,7 +12,7 @@
  */
 declare(strict_types=1);
 
-use Mimamori\{Access, Config, Gate, Mailer, Monitor, Store, View};
+use Mimamori\{Access, Config, Fetcher, Gate, Mailer, Monitor, Store, View};
 
 require dirname(__DIR__) . '/src/bootstrap.php';
 
@@ -114,6 +115,18 @@ if ($key !== null) {
     $site = $config['sites'][$key] ?? null;
     if ($site === null) {
         $fail(404, 'そのサイトは登録されていません。');
+        return;
+    }
+    if ($page === 'logs') {
+        $file = is_string($_GET['file'] ?? null) && $_GET['file'] !== '' ? $_GET['file'] : null;
+        $timeout = (int)$config['timeout'];
+        if ($file === null) {
+            echo View::logFiles($site, Fetcher::logs($site, null, 0, $timeout));
+        } else {
+            $before = is_string($_GET['before'] ?? null) && ctype_digit($_GET['before']) ? (int)$_GET['before'] : null;
+            $q = is_string($_GET['q'] ?? null) ? trim($_GET['q']) : '';
+            echo View::logLines($site, $file, Fetcher::tail($site, $file, $before, $timeout), $q);
+        }
         return;
     }
     $result = $monitor->summarize([$key], $now)[$key];

@@ -8,7 +8,7 @@ use function h;
 /**
  * 画面の HTML。JavaScript は使わない（CSP で止めている）。フォームは「ログインと IP」と最初の設定だけ。
  *
- * ページ: サイト一覧（index）/ サイトの詳細（site）/ 通知の履歴（mails）/ 設定（settings。config.php の内容を見せるだけ）/
+ * ページ: サイト一覧（index）/ サイトの詳細（site）/ ログ（logFiles・logLines）/ 通知の履歴（mails）/ 設定（settings。config.php の内容を見せるだけ）/
  *         ログインと IP（access）/ 最初の設定（setup）
  * 言葉: 状態は 正常・注意・エラー・応答なし（Monitor::LABELS）。ログの「警告」は件数の名前で、状態の「注意」とは分ける。
  *       fp は「識別コード」、config の ignore は「通知しない種類」と呼ぶ
@@ -30,7 +30,7 @@ final class View
             $nav = '<nav>' . $nav . '</nav>';
         }
         return '<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
-            . '<meta name="robots" content="noindex, nofollow"><title>' . h($title) . ' | mimamori</title><link rel="stylesheet" href="style.css"></head>'
+            . '<meta name="robots" content="noindex, nofollow"><title>' . h($title) . ' | mimamori</title><link rel="stylesheet" href="style.css?v=' . (int)@filemtime(dirname(__DIR__) . '/public/style.css') . '"></head>'
             . '<body><header class="top"><div class="top-in"><a href="./" class="brand"><span class="logo" aria-hidden="true"></span>mimamori</a>' . $nav . '</div></header>'
             . '<main>' . str_replace(['<table', '</table>'], ['<div class="table-wrap"><table', '</table></div>'], $body) . '</main></body></html>';   // 狭い画面では表だけ横に動かす
     }
@@ -191,7 +191,8 @@ final class View
         $body = '<p class="back"><a href="./">← サイト一覧</a></p>'
             . '<div class="head"><div><h1>' . h($site['name']) . ' ' . self::badge($r['status']) . '</h1>'
             . '<p class="sub">' . h($site['key']) . ' ・ ' . date('n/j H:i', (int)strtotime($r['checked_at'])) . ' 時点</p></div>'
-            . '<div class="actions">' . self::outLink($site['url']) . '<a class="button" href="?site=' . h(rawurlencode($site['key'])) . '">もう一度確認</a></div></div>';
+            . '<div class="actions">' . self::outLink($site['url']) . '<a href="?page=logs&amp;site=' . h(rawurlencode($site['key'])) . '">ログを見る</a>'
+            . '<a class="button" href="?site=' . h(rawurlencode($site['key'])) . '">もう一度確認</a></div></div>';
 
         if ($r['status'] === 'down') {
             $body .= '<p class="alert error"><b>応答がありません。</b>' . h($r['message']) . '</p>';
@@ -233,6 +234,59 @@ final class View
             $body .= '</tbody></table>';
         }
         return self::page($site['name'], $body . '</section>');
+    }
+
+    // ── ログ（サイトの /_health/logs をその場で取って見せる。保存しない） ──
+
+    private static function logsUrl(array $site, array $more = []): string
+    {
+        return '?' . h(http_build_query(['page' => 'logs', 'site' => $site['key']] + $more, '', '&', PHP_QUERY_RFC3986));
+    }
+
+    /** @param array $r Fetcher::logs の結果（一覧） */
+    public static function logFiles(array $site, array $r): string
+    {
+        $body = '<p class="back"><a href="?site=' . h(rawurlencode($site['key'])) . '">← ' . h($site['name']) . '</a></p>'
+            . '<div class="head"><div><h1>ログ</h1><p class="sub">' . h($site['name']) . ' のログ置き場にあるファイル</p></div></div>';
+        if (!$r['ok']) return self::page('ログ', $body . '<p class="alert error">' . h($r['error']) . '</p>');
+        $files = $r['files'];
+        usort($files, fn($a, $b) => [$b['mtime'] ?? '', $b['name'] ?? ''] <=> [$a['mtime'] ?? '', $a['name'] ?? '']);
+        if (!$files) return self::page('ログ', $body . '<p class="empty-line">ファイルがありません</p>');
+        $body .= '<table><thead><tr><th>ファイル</th><th class="r">大きさ</th><th>更新</th></tr></thead><tbody>';
+        foreach ($files as $f) {
+            $body .= '<tr><td><a href="' . self::logsUrl($site, ['file' => (string)$f['name']]) . '">' . h($f['name']) . '</a></td>'
+                . '<td class="r nowrap">' . h(self::bytes((int)$f['size'])) . '</td><td class="nowrap">' . h($f['mtime']) . '</td></tr>';
+        }
+        return self::page('ログ', $body . '</tbody></table>');
+    }
+
+    /** @param array $r Fetcher::tail の結果。新しい行を上に。$q があれば含む行だけ（大文字小文字は区別しない） */
+    public static function logLines(array $site, string $file, array $r, string $q): string
+    {
+        $body = '<p class="back"><a href="' . self::logsUrl($site) . '">← ' . h($site['name']) . ' のログ</a></p>'
+            . '<div class="head"><div><h1>' . h($file) . '</h1><p class="sub">' . h($site['name']) . ' ・ 新しい行が上</p></div>'
+            . '<div class="actions"><a class="button" href="' . self::logsUrl($site, ['file' => $file]) . '">最新を読み直す</a></div></div>';
+        if (!$r['ok']) return self::page($file, $body . '<p class="alert error">' . h($r['error']) . '</p>');
+
+        $body .= '<form class="search" method="get"><input type="hidden" name="page" value="logs"><input type="hidden" name="site" value="' . h($site['key']) . '">'
+            . '<input type="hidden" name="file" value="' . h($file) . '">'
+            . '<input type="search" name="q" value="' . h($q) . '" placeholder="この範囲から探す"><button>絞り込む</button></form>';
+
+        $lines = array_reverse($r['lines']);
+        if ($q !== '') $lines = array_values(array_filter($lines, fn($l) => mb_stripos($l, $q) !== false));
+        $total = count($r['lines']);
+        $body .= '<p class="muted">' . h(self::bytes($r['size'])) . ' のうち ' . ($r['from'] > 0 ? h(self::bytes($r['size'] - $r['from'])) . ' より後ろの範囲 ・ ' : '') . $total . ' 行'
+            . ($q !== '' ? ' ・ 「' . h($q) . '」を含む ' . count($lines) . ' 行' : '') . '</p>';
+        $body .= $lines ? '<pre class="log">' . h(implode("\n", $lines)) . '</pre>' : '<p class="empty-line">ありません</p>';
+        if ($r['from'] > 0) {
+            $body .= '<p><a class="button" href="' . self::logsUrl($site, ['file' => $file, 'before' => $r['from']] + ($q !== '' ? ['q' => $q] : [])) . '">さらに古い行</a></p>';
+        }
+        return self::page($file, $body);
+    }
+
+    private static function bytes(int $n): string
+    {
+        return $n >= 1048576 ? number_format($n / 1048576, 1) . ' MB' : ($n >= 1024 ? number_format($n / 1024, 1) . ' KB' : $n . ' B');
     }
 
     private static function issueTable(array $issues, bool $withDay, array $ignore = []): string

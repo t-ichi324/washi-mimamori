@@ -394,6 +394,32 @@ $check('web: html escaped',                (function () use ($serve, $group, $ge
     return str_contains($html, '&lt;script&gt;') && !str_contains($html, '<script>x');
 })());
 
+// ログ（/_health/logs をその場で取る）
+$check('logs: off on site → hint',         str_contains($get('/?page=logs&site=beta')[1], 'HEALTH_LOGS=true'));
+mkdir("$tmp/fake/alpha.logs");
+file_put_contents("$tmp/fake/alpha.logs/2026-12-23-access.log", "2026-12-23 10:00:00\t200\t/old\n2026-12-23 10:05:00\t404\t/<b>new</b>\n");
+file_put_contents("$tmp/fake/alpha.logs/access-2026-12.log", '{"time":"10:00","uri":"/a","status":200}' . "\n" . '{"time":"10:01","uri":"/b","status":500}' . "\n");
+file_put_contents("$tmp/fake/alpha.logs/app.log", "plain one\nplain two\n");
+[$code, $html] = $get('/?page=logs&site=alpha');
+$check('logs: file list',                  $code === 200 && str_contains($html, '2026-12-23-access.log') && str_contains($html, 'access-2026-12.log') && !str_contains($html, 'tok-a'));
+$check('logs: link from site page',        str_contains($get('/?site=alpha')[1], '?page=logs&amp;site=alpha'));
+[$code, $html] = $get('/?page=logs&site=alpha&file=2026-12-23-access.log');
+$check('logs: as-is text, newest first',   $code === 200 && str_contains($html, "<pre class=\"log\">2026-12-23 10:05:00\t404\t/&lt;b&gt;new") && strpos($html, 'new') < strpos($html, '/old') && !str_contains($html, '<b>new'));
+$check('logs: json line as-is',            str_contains($get('/?page=logs&site=alpha&file=access-2026-12.log')[1], '{&quot;time&quot;:&quot;10:01&quot;'));
+$html = $get('/?page=logs&site=alpha&file=2026-12-23-access.log&q=OLD')[1];
+$check('logs: search filters',             str_contains($html, '/old') && !str_contains($html, 'new&lt;'));
+$check('logs: missing file',               str_contains($get('/?page=logs&site=alpha&file=nope.log')[1], 'ありません'));
+$big = '';
+for ($i = 1; $i <= 30000; $i++) $big .= sprintf("line-%05d\n", $i);   // 330KB（1 回の上限 256KB を超える）
+file_put_contents("$tmp/fake/alpha.logs/big.log", $big);
+$alpha = $config['sites']['alpha'];
+$t1 = Fetcher::tail($alpha, 'big.log', null, 3);
+$t2 = Fetcher::tail($alpha, 'big.log', $t1['from'], 3);
+$check('logs: tail = last lines',          $t1['ok'] && end($t1['lines']) === 'line-30000' && $t1['from'] > 0 && $t1['size'] === strlen($big));
+$check('logs: older continues exactly',    $t2['from'] === 0 && $t2['lines'][0] === 'line-00001' && count($t1['lines']) + count($t2['lines']) === 30000
+                                           && sprintf('line-%05d', (int)substr($t2['lines'][count($t2['lines']) - 1], 5) + 1) === $t1['lines'][0]);
+$check('logs: older link',                 str_contains($get('/?page=logs&site=alpha&file=big.log')[1], 'before=' . $t1['from']));
+
 // 入口の設定（config.php から移した分を変える）
 [$code, $html] = $get('/?page=access');
 preg_match('/name="token" value="([0-9a-f]+)"/', $html, $tm);
